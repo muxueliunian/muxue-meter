@@ -130,7 +130,8 @@ function dayKey(d) {
 // Accounts are identified by a short hash of their uuid; the uuid itself is never stored.
 // The desktop app passes the session's account in CLAUDE_CODE_ACCOUNT_UUID and never updates
 // ~/.claude.json, which only follows the CLI's own /login; so the env var wins and the file is
-// the fallback for plain CLI sessions. Falls back to 'unknown' when neither can be read.
+// the fallback for plain CLI sessions. A CLI started with CLAUDE_CONFIG_DIR (one login per
+// directory) keeps its .claude.json there instead. Falls back to 'unknown' when neither can be read.
 async function hashId(uuid) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(uuid))
   return Array.from(new Uint8Array(buf))
@@ -143,11 +144,21 @@ const maskEmail = (email) => {
   const at = email.indexOf('@')
   return at > 0 ? email.slice(0, Math.min(2, at)) + '…' + email.slice(at) : ''
 }
+// The CLI's config directory and its .claude.json: CLAUDE_CONFIG_DIR, else ~/.claude and ~/.claude.json.
+async function configPaths($) {
+  const dir = await $.env.get('CLAUDE_CONFIG_DIR')
+  if (dir) {
+    const d = dir.replace(/\\/g, '/').replace(/\/+$/, '')
+    return { dir: d, json: d + '/.claude.json' }
+  }
+  const home = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
+  return home ? { dir: home + '/.claude', json: home + '/.claude.json' } : null
+}
 async function readCliAccount($) {
   try {
-    const home = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
-    if (!home) return null
-    const a = JSON.parse(await $.fs.read(home + '/.claude.json'))?.oauthAccount
+    const paths = await configPaths($)
+    if (!paths) return null
+    const a = JSON.parse(await $.fs.read(paths.json))?.oauthAccount
     return a?.accountUuid ? { uuid: a.accountUuid, email: a.emailAddress || '' } : null
   } catch {
     return null
@@ -273,8 +284,7 @@ async function refreshOthers($, full = false) {
 async function migrateStore($) {
   if (await $.store.get('migrated')) return
   try {
-    const home = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
-    const dir = home + '/.claude/plugins/store'
+    const dir = (await configPaths($)).dir + '/plugins/store'
     const have = new Set(await $.store.keys())
     for (const f of await $.fs.list(dir)) {
       if (f.kind !== 'file' || !/^usage-panel_.*\.json$/.test(f.name)) continue
@@ -459,7 +469,9 @@ function sessionTotals() {
 // account the sessions saw it under, an env session outweighing any number of file ones, the
 // weeks with the clearest lead first, and never to an account already given an overlapping week.
 // A session's entries under a checked account whose newest week went to another are moved there,
-// or, when the week has no owner, have their quota data left out (their tokens stay).
+// or, when the week has no owner, have their quota data left out (their tokens stay). A session
+// can change accounts midway (a /login, or a login swapped under it): its value recorded before it
+// first read that week, back to the week's start, was the old account's and stays (see cutOf).
 const weeksOf = (s, a) =>
   [s.rl?.[a]?.seven_day, s.base?.[a]?.seven_day].filter((v) => v && typeof v.r === 'number').map((v) => v.r)
 // Two different weeks of one account that overlap: impossible for the same account.
@@ -551,11 +563,22 @@ function refiled(s, fix) {
     for (const [k, v] of Object.entries(y)) if (!out[k] || (v?.at || 0) > (out[k].at || 0)) out[k] = v
     return out
   }
-  const each = (o, fn) => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k, fn(v)]))
+  const each = (o, fn) => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k, fn(v, k)]))
+  // Per fixed account, the span whose buckets stay: from the start of the week that decided the
+  // move to the bucket of the session's first reading of it (base; rl is its latest, same week).
+  // Day rows have no time of day, so they move whole.
+  const cutOf = (a) => {
+    const b = s.base?.[a]?.seven_day
+    const r = s.rl?.[a]?.seven_day
+    if (!b || typeof b.at !== 'number' || typeof b.r !== 'number' || (r && !sameWindow(b, r))) return null
+    return { lo: b.r - WINDOWS.seven_day, hi: Math.floor(b.at / BUCKET_MS) * BUCKET_MS }
+  }
+  const cuts = Object.fromEntries(Object.keys(fix).map((a) => [a, cutOf(a)]))
+  const fixAt = (t) => Object.fromEntries(Object.entries(fix).filter(([a]) => !(cuts[a] && cuts[a].lo <= t && t < cuts[a].hi)))
   return {
     ...s,
     days: each(s.days, (byAcct) => move(byAcct, known, sumRows)),
-    b: each(s.b, (byAcct) => move(byAcct, fix, sumCell)),
+    b: each(s.b, (byAcct, k) => move(byAcct, fixAt(Number(k) * BUCKET_MS), sumCell)),
     rl: move(s.rl || {}, fix, newest),
     base: move(s.base || {}, fix, newest),
     est: move(s.est || {}, fix, newest, ownEst),

@@ -15,7 +15,7 @@ opus-5-5 97.7 tok/s · 当前会话 $2.29 · 今日 $2.10 · 缓存命中 97.65%
 - 界面支持 10 种语言，默认跟随系统，也可以在详情卡右上角手动切换
 - 价值按 API 单价换算，价格表在 `hooks/register.js` 顶部的 `PRICES`（已对照 2026-10 官方价格），新模型发布后手动更新；Opus 5 系列的 fast 模式按 2 倍计价；Haiku 5.5 提示超过 10 万 token 的请求按高档价格计价，并单独显示为 `haiku-5-5@long`
 - 数据保存在 `~/.claude/plugins/store/`，不在本仓库里；每个会话只写自己的 key，多会话并行不会互相覆盖
-- 账户：用账户 uuid 的 SHA-256 前 8 位区分（桌面版取环境变量 `CLAUDE_CODE_ACCOUNT_UUID`，CLI 取 `~/.claude.json`），不保存 uuid 原文；为了能认出账户，会保存打码后的邮箱（如 `al…@example.com`），可改名覆盖
+- 账户：用账户 uuid 的 SHA-256 前 8 位区分（桌面版取环境变量 `CLAUDE_CODE_ACCOUNT_UUID`，CLI 取 `~/.claude.json`，设置了 `CLAUDE_CONFIG_DIR` 时取该目录下的 `.claude.json`），不保存 uuid 原文；为了能认出账户，会保存打码后的邮箱（如 `al…@example.com`），可改名覆盖
 - 桌面版切换账户只对之后新建的会话生效
 
 ## 需求

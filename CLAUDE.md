@@ -24,7 +24,7 @@
 - 持久数据放 `$.store`（`~/.claude/plugins/store/`），每个会话只写自己的 `s:<sessionId>` key
 - 账户只存 uuid 的 SHA-256 前 8 位，不存 uuid 原文；邮箱只存打码形式（`cfg.hints`），用作默认显示名
 - `$.state` 的键必须在 `types/index.d.ts` 声明，且调用处的 ref 必须是字面量常量（不能经由辅助函数传入变量）
-- 账户来源优先级：环境变量 `CLAUDE_CODE_ACCOUNT_UUID`（桌面版按会话注入）> `~/.claude.json`（CLI 的 /login）
+- 账户来源优先级：环境变量 `CLAUDE_CODE_ACCOUNT_UUID`（桌面版按会话注入）> `$CLAUDE_CONFIG_DIR/.claude.json`（设置了该变量的 CLI）> `~/.claude.json`（CLI 的 /login）
 - 桌面版切换账户只影响之后新建的会话
 - `$.store` 按插件名隔离：改 `plugin.json` 的 `name` 会读不到旧数据，必须写迁移（参考 `migrateStore`）
 - 共享配置 `cfg` 只能经 `updateCfg` 修改（先读最新存储再改），避免多会话互相覆盖

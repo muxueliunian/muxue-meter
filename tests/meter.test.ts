@@ -96,6 +96,27 @@ test('macOS / Linux CLI session: no USERPROFILE, account read from $HOME/.claude
   }
 })
 
+test('CLI session with CLAUDE_CONFIG_DIR: account read from that directory, not the home one', async ($, on) => {
+  world(on, {
+    env: { USERPROFILE: 'C:\\Users\\mac', CLAUDE_CONFIG_DIR: 'C:\\Users\\mac\\.claude-b' },
+    files: {
+      '/Users/mac/.claude.json': JSON.stringify({ oauthAccount: { accountUuid: 'uuid-home', emailAddress: 'home@example.org' } }),
+      '/Users/mac/.claude-b/.claude.json': JSON.stringify({ oauthAccount: { accountUuid: 'uuid-b', emailAddress: 'bee@example.org' } }),
+    },
+  })
+  const id = await hash('uuid-b')
+  await start($, 'terminal')
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    await ui.press({ key: 'view-full' })
+    const acct = await ui.find({ key: 'acct' })
+    expect(acct?.props.options).toContainEqual({ value: id, label: expect.stringContaining('be…@example.org') })
+    expect(acct?.props.options).not.toContainEqual(expect.objectContaining({ label: expect.stringContaining('ho…@example.org') }))
+    await ui.press({ key: 'view-brief' })
+    await ui.unmount()
+  }
+})
+
 test('a newer published version shows the update badge', async ($, on) => {
   world(on, { env: { HOME: '/Users/mac' }, published: '0.5.0' })
   await start($, 'desktop')
@@ -505,6 +526,57 @@ test('quota: a CLI session whose ~/.claude.json names another account is filed u
     await ui.select({ key: 'acct', value: named })
     expect(await ui.find({ type: 'Text', text: /\$50\.00/ })).toBeUndefined()
     await ui.select({ key: 'acct', value: 'all' })
+    await ui.press({ key: 'view-brief' })
+    await ui.unmount()
+  }
+})
+
+test('quota: a session that changed accounts midway keeps what it spent before on the old one', async ($, on) => {
+  const named = await hash('uuid-cli')
+  const real = await hash('uuid-real')
+  world(on, {
+    env: { HOME: '/Users/mac' },
+    files: { '/Users/mac/.claude.json': JSON.stringify({ oauthAccount: { accountUuid: 'uuid-cli', emailAddress: 'bob@example.org' } }) },
+    store: {
+      cfg: { ...enCfg, names: { [named]: 'named', [real]: 'real' } },
+      // Desktop sessions saw each account's own week and 5h window.
+      's:a': {
+        upd: NOW,
+        src: 'env',
+        days: {},
+        base: { [named]: { five_hour: { p: 0, r: NOW + 2 * H, at: NOW - 4 * H }, seven_day: { p: 10, r: NOW + 100 * H, at: NOW - 4 * H } } },
+        rl: { [named]: { five_hour: { p: 40, r: NOW + 2 * H, at: NOW - 30 * 60000 }, seven_day: { p: 10, r: NOW + 100 * H, at: NOW - 30 * 60000 } } },
+      },
+      's:b': {
+        upd: NOW,
+        src: 'env',
+        days: {},
+        base: { [real]: { five_hour: { p: 0, r: NOW + H, at: NOW - 4 * H }, seven_day: { p: 30, r: NOW + 50 * H, at: NOW - 4 * H } } },
+      },
+      // This CLI session spent $10 on the named account, then was switched to the real one and
+      // first read its week 90 minutes ago, after which it spent $5.
+      's:session-1': {
+        upd: NOW,
+        src: 'file',
+        days: {},
+        b: { [bucket(NOW - 3 * H)]: { [named]: { u: 10 } }, [bucket(NOW - H)]: { [named]: { u: 5 } } },
+        base: { [named]: { seven_day: { p: 31, r: NOW + 50 * H, at: NOW - 90 * 60000 } } },
+      },
+    },
+  })
+  await start($, 'terminal')
+  await measure($, [
+    { kind: 'five_hour', percentUsed: 10, resetsAt: iso(NOW + H) },
+    { kind: 'seven_day', percentUsed: 35, resetsAt: iso(NOW + 50 * H) },
+  ])
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    await ui.press({ key: 'view-full' })
+    await ui.press({ key: 'tab-quota' })
+    // Real: $5 over 10 points. Named: $10 over 40 points.
+    expect(await ui.find({ type: 'Text', text: /^Predicted 5h quota \$50\.00$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Predicted 5h quota \$25\.00$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /\$150\.00/ })).toBeUndefined()
     await ui.press({ key: 'view-brief' })
     await ui.unmount()
   }
