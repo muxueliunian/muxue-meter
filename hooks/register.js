@@ -28,6 +28,15 @@ const WINDOWS = { five_hour: 5 * 3600000, seven_day: 7 * 86400000 }
 const BUCKET_KEEP_MS = WINDOWS.seven_day + 86400000
 const MIN_PCT = 5
 
+// Writes. The engine keeps the whole store in one file and rewrites it on every set; a crash or
+// power cut soon after a write can leave that file zero-filled, and the engine then refuses every
+// $.store call until the file is removed. So a session writes its doc at most every FLUSH_MS, and
+// two copies of the whole store are kept in files of the plugin's own, the older one overwritten
+// at most every BACKUP_EVERY: written seldom, a copy has long reached the disk when the store breaks.
+const FLUSH_MS = 30000
+const BACKUP_EVERY = 30 * 60000
+const BACKUP_CHECK = 5 * 60000
+
 // USD per million tokens: [input, output, cache write (5 min), cache read].
 // Order matters: the first matching pattern wins. Edit here when prices change.
 const PRICES = [
@@ -92,6 +101,16 @@ const shortModel = (m) => m.replace(/^claude-/, '')
 
 const emptyRow = () => ({ i: 0, o: 0, cr: 0, cw: 0, n: 0, gms: 0, gtok: 0 })
 const emptyTotals = () => ({ ...emptyRow(), usd: 0 })
+// Two { model: row } maps, and two bucket cells, added together.
+const sumRows = (x, y) => {
+  const out = { ...x }
+  for (const [m, r] of Object.entries(y)) {
+    const t = out[m] || emptyRow()
+    out[m] = Object.fromEntries(Object.keys(emptyRow()).map((k) => [k, (t[k] || 0) + (r[k] || 0)]))
+  }
+  return out
+}
+const sumCell = (x, y) => ({ u: (x.u || 0) + (y.u || 0), ...(x.x || y.x ? { x: 1 } : {}) })
 
 let sid = null // current session id
 // This session: days[day][acct][model] = row; b[bucket][acct] = { u: usd, x: 1 if a model had no
@@ -108,6 +127,8 @@ let acctReadAt = 0
 let lastFlush = 0
 let flushTimer = null
 let lastFullRefresh = 0
+let storeErr = null // why the last $.store call failed, or null while the store works
+let docLoaded = false // this session's saved doc has been read (see loadDoc)
 
 // UI state lives in $.state so a hot reload keeps it (module variables start over).
 // Declared in types/index.d.ts. A read while drawing subscribes the drawing to the value.
@@ -203,31 +224,91 @@ async function currentAccount($) {
   return curAcct
 }
 
+// Every $.store call goes through these: a rejection is kept in storeErr for the band to show,
+// and the next call that succeeds clears it.
+async function stored($, call) {
+  try {
+    const v = await call()
+    if (storeErr) {
+      storeErr = null
+      $.ui.invalidate('ui.render')
+    }
+    return v
+  } catch (err) {
+    const msg = String(err?.message || err)
+    if (storeErr !== msg) {
+      storeErr = msg
+      $.ui.invalidate('ui.render')
+    }
+    throw err
+  }
+}
+const storeGet = ($, key) => stored($, () => $.store.get(key))
+const storeSet = ($, key, value) => stored($, () => $.store.set(key, value))
+const storeDelete = ($, key) => stored($, () => $.store.delete(key))
+const storeKeys = ($) => stored($, () => $.store.keys())
+
 async function ensureSession($) {
   const id = await $.session.id()
   if (id === sid) return
   sid = id
   lastTurnAcct = null
-  const saved = await $.store.get('s:' + id)
   doc = emptyDoc()
-  if (saved && saved.days) {
-    for (const k of Object.keys(doc)) if (saved[k] && typeof saved[k] === 'object') doc[k] = saved[k]
-    if (saved.src === 'env' || saved.src === 'file') doc.src = saved.src
-  }
+  docLoaded = false
   dataVersion++
+  await loadDoc($)
+}
+// Reads this session's saved doc. While the store cannot be read the session records into an
+// empty doc; once it can (restored from a copy first, if it was wiped), the saved doc is read and
+// what was recorded meanwhile is added to it. Until then nothing is written over the saved doc.
+async function loadDoc($) {
+  await keepStore($)
+  const saved = await storeGet($, 's:' + sid)
+  if (saved && saved.days) {
+    const src = doc.src || (saved.src === 'env' || saved.src === 'file' ? saved.src : undefined)
+    doc = mergeDoc(saved, doc)
+    if (src) doc.src = src
+  }
+  docLoaded = true
+  dataVersion++
+}
+// A saved doc with what was recorded since added: tokens and value summed, the newer latest
+// reading and estimate, and the saved first reading of a window (a new window's, from the later).
+function mergeDoc(saved, since) {
+  const out = emptyDoc()
+  for (const k of Object.keys(out)) if (saved[k] && typeof saved[k] === 'object') out[k] = { ...saved[k] }
+  for (const [day, byAcct] of Object.entries(since.days)) {
+    const d = (out.days[day] = { ...(out.days[day] || {}) })
+    for (const [a, models] of Object.entries(byAcct)) d[a] = d[a] ? sumRows(d[a], models) : models
+  }
+  for (const [k, byAcct] of Object.entries(since.b)) {
+    const c = (out.b[k] = { ...(out.b[k] || {}) })
+    for (const [a, cell] of Object.entries(byAcct)) c[a] = c[a] ? sumCell(c[a], cell) : cell
+  }
+  for (const f of ['rl', 'base', 'est']) {
+    for (const [a, byKind] of Object.entries(since[f])) {
+      const m = (out[f][a] = { ...(out[f][a] || {}) })
+      for (const [kind, v] of Object.entries(byKind)) {
+        const s = m[kind]
+        if (!s || (f === 'base' ? !sameWindow(s, v) : (v?.at || 0) > (s.at || 0))) m[kind] = v
+      }
+    }
+  }
+  return out
 }
 
 async function flush($) {
   if (!sid) return
+  if (!docLoaded) await loadDoc($)
   lastFlush = await $.clock.now()
   const old = Math.floor((lastFlush - BUCKET_KEEP_MS) / BUCKET_MS)
   for (const k of Object.keys(doc.b)) if (Number(k) < old) delete doc.b[k]
-  await $.store.set('s:' + sid, { upd: lastFlush, ...doc })
+  await storeSet($, 's:' + sid, { upd: lastFlush, ...doc })
 }
-// Write at most every 2 seconds, and always once more after the last change.
+// Write at most every FLUSH_MS, and always once more after the last change.
 function scheduleFlush($) {
   if (flushTimer) return
-  flushTimer = $.clock.after(2000, async () => {
+  flushTimer = $.clock.after(FLUSH_MS, async () => {
     flushTimer = null
     try {
       await flush($)
@@ -240,10 +321,15 @@ function scheduleFlush($) {
 const CFG_DEFAULTS = { names: {}, hints: {}, range: '7', acct: 'all', exact: false, lang: 'auto' }
 const normCfg = (c) => ({ ...CFG_DEFAULTS, ...(c || {}), names: { ...(c?.names || {}) }, hints: { ...(c?.hints || {}) } })
 async function updateCfg($, fn) {
-  const stored = await $.store.get('cfg')
-  cfg = normCfg(fn(normCfg(stored && typeof stored === 'object' ? stored : cfg)))
+  const saved = await storeGet($, 'cfg')
+  cfg = normCfg(fn(normCfg(saved && typeof saved === 'object' ? saved : cfg)))
   $.ui.invalidate('ui.render')
-  await $.store.set('cfg', cfg)
+  await storeSet($, 'cfg', cfg)
+}
+async function loadCfg($) {
+  const saved = await storeGet($, 'cfg')
+  cfg = normCfg(saved && typeof saved === 'object' ? saved : null)
+  $.ui.invalidate('ui.render')
 }
 
 // Other sessions' docs. A quick pass re-reads only new sessions and those active in the last
@@ -252,7 +338,7 @@ async function updateCfg($, fn) {
 const ACTIVE_MS = 10 * 60000
 const FULL_MS = 5 * 60000
 async function refreshOthers($, full = false) {
-  const keys = await $.store.keys()
+  const keys = await storeKeys($)
   const now = await $.clock.now()
   if (now - lastFullRefresh > FULL_MS) full = true
   if (full) lastFullRefresh = now
@@ -264,10 +350,10 @@ async function refreshOthers($, full = false) {
       next[k] = cached
       continue
     }
-    const v = await $.store.get(k)
+    const v = await storeGet($, k)
     if (!v || !v.days) continue
     if (now - (v.upd || 0) > KEEP_DAYS * 86400000) {
-      await $.store.delete(k)
+      await storeDelete($, k)
       continue
     }
     next[k] = v
@@ -282,19 +368,93 @@ async function refreshOthers($, full = false) {
 // copy the old store's keys in once, never overwriting a key this store already has.
 
 async function migrateStore($) {
-  if (await $.store.get('migrated')) return
+  if (await storeGet($, 'migrated')) return
   try {
     const dir = (await configPaths($)).dir + '/plugins/store'
-    const have = new Set(await $.store.keys())
+    const have = new Set(await storeKeys($))
     for (const f of await $.fs.list(dir)) {
       if (f.kind !== 'file' || !/^usage-panel_.*\.json$/.test(f.name)) continue
       const old = JSON.parse(await $.fs.read(dir + '/' + f.name))
       for (const [k, v] of Object.entries(old || {})) {
-        if (!have.has(k)) await $.store.set(k, v)
+        if (!have.has(k)) await storeSet($, k, v)
       }
     }
   } catch {}
-  await $.store.set('migrated', true)
+  await storeSet($, 'migrated', true)
+}
+
+// ---- backup -----------------------------------------------------------------------------
+// Two copies of the whole store in <config dir>/muxue-meter-backup/, outside the engine's own
+// folders. A store without 'migrated' is new, or was wiped when its broken file was removed:
+// before anything else reads it, and before any copy is taken of it, it gets back what the newest
+// good copy holds.
+
+async function backupPaths($) {
+  const p = await configPaths($)
+  return p ? [1, 2].map((n) => p.dir + '/muxue-meter-backup/store-' + n + '.json') : []
+}
+async function readBackup($, path) {
+  try {
+    const b = JSON.parse(await $.fs.read(path))
+    return b && b.v === 1 && typeof b.at === 'number' && b.data && typeof b.data === 'object' ? b : null
+  } catch {
+    return null
+  }
+}
+
+// Restores a wiped store from the newest good copy, then runs the migration; true when a copy was
+// restored. What the store has gained since stays: a session's doc keeps the newer of the two,
+// cfg the copy's settings with the names and hints written since added.
+async function ensureStore($) {
+  const keys = await storeKeys($)
+  if (keys.includes('migrated')) return false
+  const copies = []
+  for (const path of await backupPaths($)) copies.push(await readBackup($, path))
+  const bak = copies.filter(Boolean).sort((a, b) => b.at - a.at)[0]
+  if (bak) {
+    for (const [k, v] of Object.entries(bak.data)) {
+      const cur = keys.includes(k) ? await storeGet($, k) : undefined
+      if (cur === undefined) {
+        await storeSet($, k, v)
+      } else if (k === 'cfg') {
+        const b = normCfg(v)
+        const c = normCfg(cur)
+        await storeSet($, k, { ...b, names: { ...b.names, ...c.names }, hints: { ...b.hints, ...c.hints } })
+      } else if (k.startsWith('s:') && (v?.upd || 0) > (cur?.upd || 0)) {
+        await storeSet($, k, v)
+      }
+    }
+  }
+  await migrateStore($)
+  return !!bak
+}
+// ensureStore for a running session: a restored cfg replaces the one in memory.
+async function keepStore($) {
+  if (await ensureStore($)) await loadCfg($)
+}
+// Every 15 s: a store wiped meanwhile is restored, this session's saved doc read if it could not
+// be yet, and the other sessions read again.
+async function refreshTick($) {
+  if (sid && !docLoaded) await loadDoc($)
+  else await keepStore($)
+  await refreshOthers($)
+}
+
+// Takes a copy once the newer one is BACKUP_EVERY old, over the older or a broken one, so the other
+// always holds the last good copy; never of a wiped store, nor of one that cannot be read.
+async function backupIfDue($) {
+  await keepStore($)
+  const paths = await backupPaths($)
+  if (!paths.length) return
+  const now = await $.clock.now()
+  const copies = []
+  for (const path of paths) copies.push(await readBackup($, path))
+  if (copies.some((b) => b && now - b.at < BACKUP_EVERY)) return
+  const data = {}
+  for (const k of await storeKeys($)) data[k] = await storeGet($, k)
+  const broken = copies.findIndex((b) => !b)
+  const slot = broken >= 0 ? broken : copies[0].at <= copies[1].at ? 0 : 1
+  await $.fs.write(paths[slot], JSON.stringify({ v: 1, at: now, data }))
 }
 
 // ---- update check -----------------------------------------------------------------------
@@ -322,7 +482,7 @@ async function checkUpdate($) {
     if (!version) return
   }
   const now = await $.clock.now()
-  let saved = await $.store.get('upd')
+  let saved = await storeGet($, 'upd')
   if (!saved || now - (saved.at || 0) > UPDATE_EVERY) {
     // Record the attempt first, so a failing or offline check is not retried by every session.
     saved = { at: now, version: saved?.version || null }
@@ -330,7 +490,7 @@ async function checkUpdate($) {
       const res = await $.http.fetch(UPDATE_URL)
       if (res.ok) saved.version = JSON.parse(res.text)?.version || null
     } catch {}
-    await $.store.set('upd', saved)
+    await storeSet($, 'upd', saved)
   }
   const next = saved.version && newer(saved.version, version) ? saved.version : null
   if (next !== latest) {
@@ -549,15 +709,6 @@ function refiled(s, fix) {
     const out = Object.fromEntries(Object.entries(byKind || {}).filter(([, e]) => (e?.a ?? from) === to))
     return Object.keys(out).length ? out : null
   }
-  const sumRows = (x, y) => {
-    const out = { ...x }
-    for (const [m, r] of Object.entries(y)) {
-      const t = out[m] || emptyRow()
-      out[m] = Object.fromEntries(Object.keys(emptyRow()).map((k) => [k, (t[k] || 0) + (r[k] || 0)]))
-    }
-    return out
-  }
-  const sumCell = (x, y) => ({ u: (x.u || 0) + (y.u || 0), ...(x.x || y.x ? { x: 1 } : {}) })
   const newest = (x, y) => {
     const out = { ...x }
     for (const [k, v] of Object.entries(y)) if (!out[k] || (v?.at || 0) > (out[k].at || 0)) out[k] = v
@@ -785,6 +936,7 @@ const STR = {
     upd: "New version {v}", updHow: "Update: run this in a terminal, then /reload-plugins", updShow: "How to update",
     quota: 'Quota estimate (API-equivalent value)', w5h: '5h', w7d: 'Week', qPred: 'Predicted {w} quota {q}', qNeed: '(after {n} more)', 
     qEmpty: 'No rate-limit reading yet (subscription accounts only); it appears after your next message.', tUsage: 'Overview', tQuota: 'Quota', tModels: 'Models', tDaily: 'Daily',
+    stErr: "Usage is not being saved", stHow: "The data file is damaged. Delete it, and the meter restores itself from its backup within minutes:",
   },
   'zh-CN': {
     session: '当前会话', today: '今日', hit: '缓存命中', vHide: '收起', vBrief: '简略', vFull: '详细',
@@ -799,6 +951,7 @@ const STR = {
     upd: "新版本 {v}", updHow: "更新方法：在终端运行下面的命令，然后 /reload-plugins", updShow: "更新方法",
     quota: '额度估算（API 等价价值）', w5h: '5小时', w7d: '每周', qPred: '预测{w}额度 {q}', qNeed: '（再用 {n} 后估算）', 
     qEmpty: '还没有限额读数（仅订阅账户），发一条消息后出现', tUsage: '概览', tQuota: '额度', tModels: '模型', tDaily: '每日',
+    stErr: "用量无法保存", stHow: "数据文件已损坏。删除下面的文件后，几分钟内会自动从备份恢复：",
   },
   'zh-TW': {
     session: '目前工作階段', today: '今日', hit: '快取命中', vHide: '收合', vBrief: '簡略', vFull: '詳細',
@@ -813,6 +966,7 @@ const STR = {
     upd: "新版本 {v}", updHow: "更新方式：在終端機執行下面的指令，然後 /reload-plugins", updShow: "更新方式",
     quota: '額度估算（API 等價價值）', w5h: '5小時', w7d: '每週', qPred: '預測{w}額度 {q}', qNeed: '（再用 {n} 後估算）', 
     qEmpty: '還沒有限額讀數（僅訂閱帳號），傳送一則訊息後出現', tUsage: '概覽', tQuota: '額度', tModels: '模型', tDaily: '每日',
+    stErr: "用量無法儲存", stHow: "資料檔已損毀。刪除下面的檔案後，幾分鐘內會自動從備份還原：",
   },
   ja: {
     session: 'セッション', today: '今日', hit: 'キャッシュ命中', vHide: '隠す', vBrief: '簡易', vFull: '詳細',
@@ -827,6 +981,7 @@ const STR = {
     upd: "新バージョン {v}", updHow: "更新方法：ターミナルで次のコマンドを実行し、/reload-plugins", updShow: "更新方法",
     quota: '利用枠の推定（API 換算額）', w5h: '5時間', w7d: '週', qPred: '{w}の予測枠 {q}', qNeed: '（あと {n} で推定）', 
     qEmpty: '上限の読み取りはまだありません（サブスクリプションのみ）。次のメッセージ後に表示されます。', tUsage: '概要', tQuota: '利用枠', tModels: 'モデル', tDaily: '日別',
+    stErr: "使用量を保存できません", stHow: "データファイルが壊れています。下のファイルを削除すると、数分以内にバックアップから自動で復元されます：",
   },
   ko: {
     session: '현재 세션', today: '오늘', hit: '캐시 적중', vHide: '숨기기', vBrief: '간략', vFull: '자세히',
@@ -841,6 +996,7 @@ const STR = {
     upd: "새 버전 {v}", updHow: "업데이트: 터미널에서 아래 명령을 실행한 뒤 /reload-plugins", updShow: "업데이트 방법",
     quota: '한도 추정 (API 환산 가치)', w5h: '5시간', w7d: '주간', qPred: '{w} 예상 한도 {q}', qNeed: '({n} 더 사용 후 추정)', 
     qEmpty: '아직 한도 정보가 없습니다(구독 계정만). 다음 메시지 후 표시됩니다.', tUsage: '개요', tQuota: '한도', tModels: '모델', tDaily: '일별',
+    stErr: "사용량을 저장할 수 없음", stHow: "데이터 파일이 손상되었습니다. 아래 파일을 삭제하면 몇 분 안에 백업에서 자동으로 복원됩니다:",
   },
   es: {
     session: 'Sesión', today: 'Hoy', hit: 'Acierto de caché', vHide: 'Ocultar', vBrief: 'Breve', vFull: 'Detalles',
@@ -855,6 +1011,7 @@ const STR = {
     upd: "Nueva versión {v}", updHow: "Para actualizar: ejecuta esto en una terminal y luego /reload-plugins", updShow: "Cómo actualizar",
     quota: 'Cuota estimada (valor equivalente en API)', w5h: '5 h', w7d: 'Semana', qPred: 'Cuota prevista ({w}) {q}', qNeed: '(tras {n} más)', 
     qEmpty: 'Aún no hay lectura de límites (solo cuentas de suscripción); aparece tras tu próximo mensaje.', tUsage: 'Resumen', tQuota: 'Cuota', tModels: 'Modelos', tDaily: 'Diario',
+    stErr: "El uso no se está guardando", stHow: "El archivo de datos está dañado. Bórralo y el medidor se restaurará desde su copia de seguridad en unos minutos:",
   },
   de: {
     session: 'Sitzung', today: 'Heute', hit: 'Cache-Treffer', vHide: 'Ausblenden', vBrief: 'Kurz', vFull: 'Details',
@@ -869,6 +1026,7 @@ const STR = {
     upd: "Neue Version {v}", updHow: "Aktualisieren: dies in einem Terminal ausführen, dann /reload-plugins", updShow: "So aktualisieren",
     quota: 'Kontingent geschätzt (API-Gegenwert)', w5h: '5 Std', w7d: 'Woche', qPred: 'Prognose {w}-Kontingent {q}', qNeed: '(nach weiteren {n})', 
     qEmpty: 'Noch kein Limit-Wert (nur Abo-Konten); erscheint nach der nächsten Nachricht.', tUsage: 'Übersicht', tQuota: 'Kontingent', tModels: 'Modelle', tDaily: 'Täglich',
+    stErr: "Nutzung wird nicht gespeichert", stHow: "Die Datendatei ist beschädigt. Lösche sie, dann stellt sich die Anzeige in wenigen Minuten aus der Sicherung wieder her:",
   },
   fr: {
     session: 'Session', today: "Aujourd'hui", hit: 'Succès du cache', vHide: 'Masquer', vBrief: 'Bref', vFull: 'Détails',
@@ -883,6 +1041,7 @@ const STR = {
     upd: "Nouvelle version {v}", updHow: "Mise à jour : lancez ceci dans un terminal, puis /reload-plugins", updShow: "Comment mettre à jour",
     quota: 'Quota estimé (valeur équivalente API)', w5h: '5 h', w7d: 'Semaine', qPred: 'Quota prévu ({w}) {q}', qNeed: '(après {n} de plus)', 
     qEmpty: 'Pas encore de relevé des limites (comptes abonnés seulement) ; il apparaît après le prochain message.', tUsage: 'Aperçu', tQuota: 'Quota', tModels: 'Modèles', tDaily: 'Par jour',
+    stErr: "L’usage n’est pas enregistré", stHow: "Le fichier de données est endommagé. Supprimez-le et le compteur se restaurera depuis sa sauvegarde en quelques minutes :",
   },
   pt: {
     session: 'Sessão', today: 'Hoje', hit: 'Acerto de cache', vHide: 'Ocultar', vBrief: 'Breve', vFull: 'Detalhes',
@@ -897,6 +1056,7 @@ const STR = {
     upd: "Nova versão {v}", updHow: "Para atualizar: execute isto num terminal e depois /reload-plugins", updShow: "Como atualizar",
     quota: 'Cota estimada (valor equivalente na API)', w5h: '5 h', w7d: 'Semana', qPred: 'Cota prevista ({w}) {q}', qNeed: '(após mais {n})', 
     qEmpty: 'Ainda não há leitura de limites (só contas de assinatura); aparece após a próxima mensagem.', tUsage: 'Resumo', tQuota: 'Cota', tModels: 'Modelos', tDaily: 'Diário',
+    stErr: "O uso não está sendo salvo", stHow: "O arquivo de dados está danificado. Apague-o e o medidor se restaura do backup em poucos minutos:",
   },
   ru: {
     session: 'Сессия', today: 'Сегодня', hit: 'Попадания в кэш', vHide: 'Скрыть', vBrief: 'Кратко', vFull: 'Подробно',
@@ -911,6 +1071,7 @@ const STR = {
     upd: "Новая версия {v}", updHow: "Обновление: выполните это в терминале, затем /reload-plugins", updShow: "Как обновить",
     quota: 'Оценка лимита (эквивалент по API)', w5h: '5 ч', w7d: 'Неделя', qPred: 'Прогноз лимита ({w}) {q}', qNeed: '(ещё {n})', 
     qEmpty: 'Данных о лимитах пока нет (только для подписки); появятся после следующего сообщения.', tUsage: 'Обзор', tQuota: 'Лимит', tModels: 'Модели', tDaily: 'По дням',
+    stErr: "Использование не сохраняется", stHow: "Файл данных повреждён. Удалите его, и счётчик восстановится из резервной копии в течение нескольких минут:",
   },
 }
 
@@ -963,11 +1124,8 @@ export function register(on) {
         await fn()
       } catch {}
     }
-    await step(() => migrateStore($))
-    await step(async () => {
-      const saved = await $.store.get('cfg')
-      cfg = normCfg(saved && typeof saved === 'object' ? saved : null)
-    })
+    await step(() => ensureStore($))
+    await step(() => loadCfg($))
     await step(async () => (autoLang = await detectLang($)))
     await step(() => ensureSession($))
     await step(() => currentAccount($))
@@ -975,10 +1133,12 @@ export function register(on) {
     await step(() => refreshOthers($, true))
     // Readings the engine already holds (after a reload); later ones come with session.measure.
     await step(async () => saveReadings($, (await $.session.usage()).rateLimits))
+    await step(() => backupIfDue($))
     await step(() => {
       checkUpdate($).catch(() => {})
       $.clock.every(3600000, () => checkUpdate($).catch(() => {}))
-      $.clock.every(15000, () => refreshOthers($).catch(() => {}))
+      $.clock.every(15000, () => refreshTick($).catch(() => {}))
+      $.clock.every(BACKUP_CHECK, () => backupIfDue($).catch(() => {}))
     })
     try {
       await $.command.register({ name: 'meter', description: tr('cmd'), immediate: true })
@@ -994,8 +1154,9 @@ export function register(on) {
   // /clear, /resume and /branch change the session id: start from that session's own doc.
   on('classic.SessionStart', { source: ['clear', 'resume', 'fork'] }, async ($, e, next) => {
     try {
-      // Write what the previous session recorded since the last flush before switching away.
-      await flush($)
+      // Write what the previous session recorded since the last flush before switching away; a
+      // store that cannot be written must not keep this session on the previous one's doc.
+      await flush($).catch(() => {})
       sid = null
       await ensureSession($)
       // The session just left is now one of the others: read it at once so its usage stays counted.
@@ -1103,9 +1264,9 @@ export function register(on) {
       [...compact, ...fillShort],
       compact,
     ].map((p) => p.join(' · '))
-    const badge = latest
-      ? strWidth('⬆ ' + tr('upd', { v: 'v' + latest })) + 2 + (expanded ? 0 : strWidth(tr('updShow')) + 2)
-      : 0
+    const badge =
+      (latest ? strWidth('⬆ ' + tr('upd', { v: 'v' + latest })) + 2 + (expanded ? 0 : strWidth(tr('updShow')) + 2) : 0) +
+      (storeErr ? strWidth(tr('stErr')) + 2 : 0)
     const langW = expanded ? strWidth(cfg.lang === 'auto' ? 'Auto · ' + LANG_NAMES[autoLang] : LANG_NAMES[cfg.lang] || '') + 8 : 0
     // The view switch: its labels and the gaps between them and before it.
     // The current view is drawn in brackets, 2 cells more.
@@ -1119,6 +1280,7 @@ export function register(on) {
       columnGap: 2,
       children: [
         Text({ dimColor: true, wrap: 'truncate-end', children: [status] }),
+        ...(storeErr ? [Text({ color: 'error', children: [tr('stErr')] })] : []),
         ...(latest ? [Text({ color: 'yellow', children: ['⬆ ' + tr('upd', { v: 'v' + latest })] })] : []),
         // Opens the card, where the update command is.
         ...(latest && !expanded
@@ -1174,6 +1336,12 @@ export function register(on) {
       children.push(Text({ color: 'yellow', children: [tr('updHow')] }))
       children.push(Code({ source: updateCommand($), language: 'sh' }))
     }
+    if (expanded && storeErr) {
+      // The engine names the file it cannot parse; any other failure is shown as it came.
+      const broken = storeErr.match(/file (.+?\.json)/)?.[1]
+      children.push(Text({ color: 'error', children: [broken ? tr('stHow') : storeErr] }))
+      if (broken) children.push(Code({ source: broken }))
+    }
     if (expanded) children.push(detailView($, els, now, cols, editingName, tab))
     const rest = await next(e)
     if (rest) children.push(rest)
@@ -1189,7 +1357,8 @@ export function register(on) {
     if (savedView !== 'hidden') return next(e)
     const { Box, Button } = $.ui.resolve(e)
     const tps = (await $.state.get(S_TPS)).value ?? null
-    const label = (tps ? tps.value.toFixed(0) : '—') + ' t/s · ' + usdOf(sessionTotals()) + (latest ? ' ⬆' : '')
+    const label =
+      (tps ? tps.value.toFixed(0) : '—') + ' t/s · ' + usdOf(sessionTotals()) + (latest ? ' ⬆' : '') + (storeErr ? ' !' : '')
     const entry = Button({ key: 'meter-show', label, plain: true, dimColor: true, onPress: () => setView($, 'brief') })
     const rest = await next(e)
     return rest ? Box({ flexDirection: 'row', columnGap: 2, children: [entry, rest] }) : entry

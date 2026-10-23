@@ -30,15 +30,53 @@ type World = {
   store?: Record<string, unknown>
   published?: string | null
   rateLimits?: { kind: string; percentUsed: number; resetsAt?: string }[]
+  // While `on`, every store call is refused as the engine refuses a store file it cannot parse;
+  // `wiped` turned on with it off, the store comes back empty, as when the broken file is deleted.
+  broken?: { on: boolean; wiped?: boolean }
+  // The key of every store write, in order.
+  sets?: string[]
+  // Every $.fs.write, in order, its path without a drive letter; what is written can be read back.
+  written?: { path: string; text: string }[]
+}
+
+const BROKEN_FILE = 'C:\\Users\\me\\.claude\\plugins\\store\\muxue-meter_inline-0123456789ab.json'
+
+// mock.store with the two above: a store in memory that can be broken and mended, and its writes.
+function memStore(on: On, entries: Record<string, unknown>, w: World) {
+  const data: Record<string, unknown> = { ...entries }
+  const refused = () => {
+    if (w.broken?.on) return { deny: 'muxue-meter@inline: store file ' + BROKEN_FILE + " is malformed (JSON Parse error: Unrecognized token '\\u0000')" }
+    if (w.broken?.wiped) {
+      for (const k of Object.keys(data)) delete data[k]
+      w.broken.wiped = false
+    }
+    return null
+  }
+  on('store.get', ($, e) => refused() ?? { value: data[e.key] })
+  on('store.set', ($, e) => {
+    if (refused()) return refused()
+    data[e.key] = JSON.parse(JSON.stringify(e.value))
+    w.sets?.push(e.key)
+    return { value: undefined }
+  })
+  on('store.delete', ($, e) => refused() ?? (delete data[e.key], { value: undefined }))
+  on('store.keys', () => refused() ?? { value: Object.keys(data) })
 }
 
 // Answers every noun the plugin calls beneath it. Files are matched by path suffix, so the
 // same table serves C:\Users\x and /Users/x homes.
 function world(on: On, w: World) {
   const clock = mock.clock(on, { now: NOW })
-  mock.store(on, w.store ?? {})
+  if (w.broken || w.sets) memStore(on, w.store ?? {}, w)
+  else mock.store(on, w.store ?? {})
   mock.env(on, w.env)
   const files: Record<string, string> = { '/.claude-plugin/plugin.json': JSON.stringify({ version: '0.4.0' }), ...(w.files ?? {}) }
+  on('fs.write', ($, e) => {
+    const path = e.path.replace(/\\/g, '/').replace(/^[A-Za-z]:/, '')
+    files[path] = e.text
+    w.written?.push({ path, text: e.text })
+    return { value: undefined }
+  })
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   // The engine's own drawing: the footer's mode labels joined by ' & ', nothing elsewhere.
   on('ui.render', ($, e) => {
@@ -795,4 +833,182 @@ test('quota: when env sessions contradict each other, the weeks most of them saw
     await ui.press({ key: 'view-brief' })
     await ui.unmount()
   }
+})
+
+// ---- store damage and backup -------------------------------------------------------------
+
+const BACKUP = '/Users/mac/.claude/muxue-meter-backup/store-'
+const copy = (at: number, data: Record<string, unknown>) => JSON.stringify({ v: 1, at, data })
+// The texts drawn in the error colour (the prompt is in the system's language: cfg is unreadable).
+const errorTexts = async (ui: any) => (await ui.findAll({ type: 'Text' })).filter((t: any) => t.props.color === 'error')
+const brokenFile = async (ui: any) => (await ui.findAll({ type: 'Code' })).find((c: any) => c.props.source === BROKEN_FILE)
+
+test('a damaged store: the band says usage is not saved and names the file, until the store works again', async ($, on) => {
+  const broken = { on: true }
+  const written: { path: string; text: string }[] = []
+  const clock = world(on, {
+    env: { HOME: '/Users/mac' },
+    store: { cfg: enCfg, migrated: true },
+    broken,
+    written,
+    files: { [BACKUP + '1.json']: copy(NOW - 2 * H, { migrated: true, cfg: enCfg }) },
+  })
+  await start($, 'terminal')
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    // The status line and its warning, no instructions yet.
+    expect(await errorTexts(ui)).toHaveLength(1)
+    expect(await brokenFile(ui)).toBeUndefined()
+    // The card adds what to do and the file to delete.
+    await ui.press({ key: 'view-full' })
+    expect(await errorTexts(ui)).toHaveLength(2)
+    expect(await brokenFile(ui)).toBeDefined()
+    await ui.press({ key: 'view-hidden' })
+    const foot = await $.ui.mount({ plugin: 'muxue-meter', surface, ...footer() })
+    expect((await foot.find({ key: 'meter-show' }))?.props.label).toMatch(/ !$/)
+    await foot.press({ key: 'meter-show' })
+    await foot.unmount()
+    await ui.unmount()
+  }
+  // A store that cannot be read is never copied over a good copy.
+  await clock.advance(10 * 60000)
+  expect(written).toEqual([])
+  // The file is removed: the next refresh finds the store working again.
+  broken.on = false
+  await clock.advance(15000)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    expect(await errorTexts(ui)).toHaveLength(0)
+    await ui.press({ key: 'view-full' })
+    expect(await errorTexts(ui)).toHaveLength(0)
+    expect(await brokenFile(ui)).toBeUndefined()
+    await ui.press({ key: 'view-brief' })
+    await ui.unmount()
+  }
+})
+
+test('a wiped store gets back the newest good copy, keeping the names written since', async ($, on) => {
+  const id = await hash('uuid-desktop')
+  const other = await hash('uuid-other')
+  const written: { path: string; text: string }[] = []
+  world(on, {
+    env: { HOME: '/Users/mac', CLAUDE_CODE_ACCOUNT_UUID: 'uuid-desktop' },
+    // Wiped (no 'migrated'); a name was given since.
+    store: { cfg: { ...enCfg, names: { [id]: 'home' } } },
+    written,
+    files: {
+      [BACKUP + '1.json']: copy(NOW - 3 * H, { migrated: true, cfg: { ...enCfg, names: { [other]: 'stale' } } }),
+      [BACKUP + '2.json']: copy(NOW - H, {
+        migrated: true,
+        cfg: { ...enCfg, names: { [other]: 'work' } },
+        's:old': { upd: NOW - H, days: used(other) },
+      }),
+    },
+  })
+  await start($, 'desktop')
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    await ui.press({ key: 'view-full' })
+    const acct = await ui.find({ key: 'acct' })
+    expect(acct?.props.options).toContainEqual({ value: other, label: 'work' })
+    expect(acct?.props.options).toContainEqual({ value: id, label: expect.stringContaining('home') })
+    await ui.press({ key: 'view-brief' })
+    await ui.unmount()
+  }
+  // The copy taken next holds the restored store and goes over the older copy, never the newer.
+  expect(written.map((w) => w.path)).toEqual([BACKUP + '1.json'])
+  const data = JSON.parse(written[0].text).data
+  expect(data['s:old']).toBeDefined()
+  expect(data.cfg.names).toEqual({ [other]: 'work', [id]: 'home' })
+})
+
+test('copies are taken every 30 minutes, each over the older one', async ($, on) => {
+  const written: { path: string; text: string }[] = []
+  const clock = world(on, { env: { HOME: '/Users/mac' }, store: { cfg: enCfg, migrated: true }, written })
+  await start($, 'terminal')
+  expect(written.map((w) => w.path)).toEqual([BACKUP + '1.json'])
+  await clock.advance(25 * 60000)
+  expect(written.length).toBe(1)
+  await clock.advance(5 * 60000)
+  await clock.advance(30 * 60000)
+  expect(written.map((w) => w.path)).toEqual([BACKUP + '1.json', BACKUP + '2.json', BACKUP + '1.json'])
+  expect(JSON.parse(written[2].text)).toMatchObject({ v: 1, at: NOW + 60 * 60000, data: { migrated: true, cfg: enCfg } })
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    expect(await errorTexts(ui)).toHaveLength(0)
+    await ui.unmount()
+  }
+})
+
+test('a session writes its usage at most every 30 seconds', async ($, on) => {
+  const sets: string[] = []
+  const clock = world(on, { env: { HOME: '/Users/mac' }, store: { cfg: enCfg, migrated: true }, sets })
+  const writes = () => sets.filter((k) => k.startsWith('s:')).length
+  const usage = { model: 'claude-opus-5-5', input_tokens: 10, output_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  on('turn.step', async function* ($: any, e: any, next: any) {
+    yield { kind: 'text', index: 0, text: 'x' }
+    await clock.advance(1000)
+    yield { kind: 'stop', stopReason: 'end_turn', usage }
+    return { turnId: e.turnId, index: 0, answer: 'x', toolUses: [], stopReason: 'end_turn', usage }
+  } as any)
+  await start($, 'terminal')
+  // Three responses within 18 seconds: nothing written yet.
+  for (let k = 0; k < 3; k++) {
+    const stream: any = $.turn.step({ turnId: 't' + k, index: 0, model: 'claude-opus-5-5', messageCount: 1 } as any)
+    for await (const _ of stream) {
+    }
+    await stream.result
+    await clock.advance(5000)
+  }
+  expect(writes()).toBe(0)
+  await clock.advance(30000)
+  expect(writes()).toBe(1)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    expect(await ui.find({ type: 'Text', text: /Session \$/ })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('a session resumed while the store was broken keeps its earlier usage once the file is deleted', async ($, on) => {
+  const id = await hash('uuid-desktop')
+  const broken = { on: true, wiped: false }
+  const written: { path: string; text: string }[] = []
+  // Sonnet 5.5 output at $10 per million: 100k tokens = $1.00, once before the crash, once after.
+  const row = { i: 0, o: 100000, cr: 0, cw: 0, n: 1, gms: 0, gtok: 0 }
+  const before = { upd: NOW - H, days: { '2026-10-01': { [id]: { 'claude-sonnet-5-5': row } } } }
+  const clock = world(on, {
+    env: { HOME: '/Users/mac', CLAUDE_CODE_ACCOUNT_UUID: 'uuid-desktop' },
+    store: { cfg: enCfg, migrated: true, 's:session-1': before },
+    broken,
+    written,
+    files: { [BACKUP + '1.json']: copy(NOW - H, { migrated: true, cfg: enCfg, 's:session-1': before }) },
+  })
+  const usage = { model: 'claude-sonnet-5-5', input_tokens: 0, output_tokens: 100000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  on('turn.step', async function* ($: any, e: any, next: any) {
+    yield { kind: 'text', index: 0, text: 'x' }
+    await clock.advance(1000)
+    yield { kind: 'stop', stopReason: 'end_turn', usage }
+    return { turnId: e.turnId, index: 0, answer: 'x', toolUses: [], stopReason: 'end_turn', usage }
+  } as any)
+  await start($, 'desktop')
+  const stream: any = $.turn.step({ turnId: 't', index: 0, model: 'claude-sonnet-5-5', messageCount: 1 } as any)
+  for await (const _ of stream) {
+  }
+  await stream.result
+  // The broken file is deleted: the store comes back empty, is restored, and the session's own
+  // saved doc is read with what it recorded meanwhile added; then flushed, then copied.
+  broken.on = false
+  broken.wiped = true
+  await clock.advance(15000)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    expect(await ui.find({ type: 'Text', text: /Session \$2\.00/ })).toBeDefined()
+    expect(await errorTexts(ui)).toHaveLength(0)
+    await ui.unmount()
+  }
+  await clock.advance(5 * 60000)
+  const last = JSON.parse(written[written.length - 1].text).data['s:session-1']
+  const outTokens = Object.values(last.days as Record<string, any>).reduce((n, byAcct) => n + byAcct[id]['claude-sonnet-5-5'].o, 0)
+  expect(outTokens).toBe(200000)
 })

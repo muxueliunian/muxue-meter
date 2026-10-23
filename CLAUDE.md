@@ -22,6 +22,12 @@
 
 ## 数据
 - 持久数据放 `$.store`（`~/.claude/plugins/store/`），每个会话只写自己的 `s:<sessionId>` key
+- 引擎把整个 store 存成一个文件、每次 set 都整份重写；写入后不久断电会留下全是 `\0` 的文件，之后引擎拒绝所有 `$.store` 调用。所以：
+  - `$.store` 一律经 `storeGet` / `storeSet` / `storeKeys` / `storeDelete` 调用，失败记入 `storeErr` 并在界面提示，不要直接调用
+  - 会话数据最多每 `FLUSH_MS`（30 秒）写一次，不要调高写入频率
+  - 整个 store 的两份轮换备份放 `$CLAUDE_CONFIG_DIR` 或 `~/.claude` 下的 `muxue-meter-backup/`（不放引擎管理的 `plugins/` 下），最多每 30 分钟覆盖较旧的一份
+  - 缺 `migrated` 的 store 视为被清空，先经 `ensureStore` 从备份恢复再做别的；读写 store 的定时任务要先走 `keepStore`，否则会把空 store 备份覆盖掉好的备份
+  - 会话自己的已存 doc 没读到之前（`docLoaded` 为 false）不得写 `s:<sessionId>`；store 恢复后由 `loadDoc` 读出并把期间记录合并进去
 - 账户只存 uuid 的 SHA-256 前 8 位，不存 uuid 原文；邮箱只存打码形式（`cfg.hints`），用作默认显示名
 - `$.state` 的键必须在 `types/index.d.ts` 声明，且调用处的 ref 必须是字面量常量（不能经由辅助函数传入变量）
 - 账户来源优先级：环境变量 `CLAUDE_CODE_ACCOUNT_UUID`（桌面版按会话注入）> `$CLAUDE_CONFIG_DIR/.claude.json`（设置了该变量的 CLI）> `~/.claude.json`（CLI 的 /login）
