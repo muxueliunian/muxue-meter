@@ -741,6 +741,36 @@ test('Haiku 5.5 is priced by prompt length, and Sonnet 5.5 cache reads at $0.10'
   }
 })
 
+test('Fable 5.2 and Mythos 5.2 are priced at $8 / $40, cache read $0.20', async ($, on) => {
+  const clock = world(on, { env: { HOME: '/Users/mac', CLAUDE_CODE_ACCOUNT_UUID: 'uuid-desktop' }, store: { cfg: enCfg } })
+  const usages: Record<string, any> = {
+    // 1M output at $40.
+    a: { model: 'claude-fable-5-2', input_tokens: 0, output_tokens: 1e6, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    // 1M input at $8 + 10M cache read at $0.20 (Fable 5.1 would be $10 and $0.25).
+    b: { model: 'claude-mythos-5-2', input_tokens: 1e6, output_tokens: 0, cache_read_input_tokens: 1e7, cache_creation_input_tokens: 0 },
+  }
+  on('turn.step', async function* ($: any, e: any, next: any) {
+    const usage = usages[e.turnId]
+    yield { kind: 'text', index: 0, text: 'x' }
+    await clock.advance(1000)
+    yield { kind: 'stop', stopReason: 'end_turn', usage }
+    return { turnId: e.turnId, index: 0, answer: 'x', toolUses: [], stopReason: 'end_turn', usage }
+  } as any)
+  await start($, 'desktop')
+  for (const turnId of Object.keys(usages)) {
+    const stream: any = $.turn.step({ turnId, index: 0, model: usages[turnId].model, messageCount: 1 } as any)
+    for await (const _ of stream) {
+    }
+    await stream.result
+  }
+  // 40 + (8 + 2)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    expect(await ui.find({ type: 'Text', text: /Session \$50\.00/ })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
 // An account shows up in the picker only with tokens recorded: one request under it.
 const used = (a: string) => ({ '2026-10-02': { [a]: { 'claude-opus-5-5': { i: 1, o: 1, cr: 0, cw: 0, n: 1, gms: 0, gtok: 0 } } } })
 

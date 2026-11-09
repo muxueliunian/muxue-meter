@@ -40,6 +40,7 @@ const BACKUP_CHECK = 5 * 60000
 // USD per million tokens: [input, output, cache write (5 min), cache read].
 // Order matters: the first matching pattern wins. Edit here when prices change.
 const PRICES = [
+  [/fable-5-2|mythos-5-2/, 8, 40, 10, 0.2],
   [/fable-5-1|mythos-5-1/, 10, 50, 12.5, 0.25],
   [/fable-5|mythos-5/, 10, 50, 12.5, 1],
   [/opus-5-5/, 4, 20, 5, 0.2],

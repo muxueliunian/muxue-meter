@@ -13,7 +13,7 @@ opus-5-5 97.7 tok/s · Session $2.29 · Today $2.10 · Cache hit 97.65%   Hide  
 - Quota estimate (in the details card): works back from how full the 5-hour and weekly limits are to how big they are, `quota ≈ API-equivalent value recorded since the window's first reading ÷ the points the fill rose since` (a figure appears once the rise is 5 points), shown as "Predicted 5h quota" and "Predicted Week quota"; worked out per account, one group per account. Until then the last estimate is shown. A CLI session whose `~/.claude.json` names another account than the one it really uses is told apart by its weekly reset time and counted under the right account
 - The status line and the details card adapt to the available width: everything when there is room, shorter forms when it gets narrow
 - The UI comes in 10 languages; it follows the system language by default and can be switched from the top right of the details card
-- Values are API-equivalent cost at API prices. The price table is `PRICES` at the top of `hooks/register.js` (checked against the official prices as of 2026-10) and is updated by hand when new models ship; Opus 5 fast mode is billed at 2×; Haiku 5.5 requests whose prompt is over 100K tokens are billed at its higher tier and listed separately as `haiku-5-5@long`
+- Values are API-equivalent cost at API prices. The price table is `PRICES` at the top of `hooks/register.js` (checked against the official prices as of 2026-11) and is updated by hand when new models ship; Opus 5 fast mode is billed at 2×; Haiku 5.5 requests whose prompt is over 100K tokens are billed at its higher tier and listed separately as `haiku-5-5@long`
 - Data is stored in `~/.claude/plugins/store/`, not in this repository. Each session writes only its own key, so parallel sessions never overwrite each other
 - A power cut or crash can damage the data file, so the meter writes at most every 30 seconds and keeps two rotating backups in `~/.claude/muxue-meter-backup/`, refreshed every 30 minutes. If the file is damaged, the band says "Usage is not being saved" and the detailed view names the file to delete; once it is deleted, the meter restores itself from the backup within minutes
 - Accounts are told apart by the first 8 characters of the SHA-256 of the account uuid (Desktop reads the `CLAUDE_CODE_ACCOUNT_UUID` environment variable, the CLI reads `~/.claude.json`, or `.claude.json` in `CLAUDE_CONFIG_DIR` when that is set); the uuid itself is never stored. So you can recognise an account, a masked email (e.g. `al…@example.com`) is stored; you can rename it
@@ -21,7 +21,7 @@ opus-5-5 97.7 tok/s · Session $2.29 · Today $2.10 · Cache hit 97.65%   Hide  
 
 ## Requirements
 
-Claude Code's mods (function hooks) feature; developed and tested on v2.1.299. Works in the Desktop app's Code tab (adapted to its new footer layout of 2026-10) and in the CLI. WSL sessions are not supported.
+Claude Code's mods (function hooks) feature; developed and tested on v2.1.299. Works in the Desktop app's Code tab (adapted to its new footer layout of 2026-11) and in the CLI. WSL sessions are not supported.
 
 Platforms: tested on real Windows hardware. macOS / Linux are covered by automated tests (with a simulated `$HOME`; CI runs on all three platforms) but **not yet tested on a real Mac**. If something breaks, please open an issue with a screenshot.
 
