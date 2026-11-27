@@ -9,6 +9,8 @@ declare module 'claude-code' {
       editingName: boolean
       tps: MuxueMeterTps | null
       tab: 'usage' | 'quota' | 'models' | 'daily'
+      // The transcript's latest atis-latch value ('' when empty), null before one is read.
+      atis: string | null
     }
   }
 }

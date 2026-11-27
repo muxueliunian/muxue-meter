@@ -37,7 +37,12 @@ type World = {
   sets?: string[]
   // Every $.fs.write, in order, its path without a drive letter; what is written can be read back.
   written?: { path: string; text: string }[]
+  // The session's transcript, at TRANSCRIPT; none kept when left out.
+  transcript?: string
 }
+
+const TRANSCRIPT = '/Users/me/.claude/projects/work/session-1.jsonl'
+const latch = (atis: string) => JSON.stringify({ type: 'atis-latch', atis, sessionId: 'session-1' }) + '\n'
 
 const BROKEN_FILE = 'C:\\Users\\me\\.claude\\plugins\\store\\muxue-meter_inline-0123456789ab.json'
 
@@ -70,7 +75,17 @@ function world(on: On, w: World) {
   if (w.broken || w.sets) memStore(on, w.store ?? {}, w)
   else mock.store(on, w.store ?? {})
   mock.env(on, w.env)
-  const files: Record<string, string> = { '/.claude-plugin/plugin.json': JSON.stringify({ version: '0.4.0' }), ...(w.files ?? {}) }
+  const files: Record<string, string> = {
+    '/.claude-plugin/plugin.json': JSON.stringify({ version: '0.4.0' }),
+    ...(w.transcript === undefined ? {} : { [TRANSCRIPT]: w.transcript }),
+    ...(w.files ?? {}),
+  }
+  on('session.info', () => ({ value: { transcriptPath: w.transcript === undefined ? '' : TRANSCRIPT } as any }))
+  on('fs.stat', ($, e) => {
+    const hit = Object.keys(files).find((k) => e.path.replace(/\\/g, '/').endsWith(k))
+    if (!hit) throw new Error('ENOENT: ' + e.path)
+    return { value: { kind: 'file', size: files[hit].length, mtimeMs: NOW, isLink: false } as any }
+  })
   on('fs.write', ($, e) => {
     const path = e.path.replace(/\\/g, '/').replace(/^[A-Za-z]:/, '')
     files[path] = e.text
@@ -87,7 +102,9 @@ function world(on: On, w: World) {
   on('fs.read', ($, e) => {
     const hit = Object.keys(files).find((k) => e.path.replace(/\\/g, '/').endsWith(k))
     if (!hit) throw new Error('ENOENT: ' + e.path)
-    return { value: files[hit] }
+    const text = files[hit]
+    const from = e.offset ?? 0
+    return { value: e.length === undefined ? text.slice(from) : text.slice(from, from + e.length) }
   })
   on('fs.list', () => ({ value: [] }))
   on('http.fetch', () =>
@@ -187,6 +204,48 @@ test('narrow band: the status line drops to its compact form', async ($, on) => 
   for (const surface of SURFACES) {
     const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band(40) })
     expect(await ui.find({ type: 'Text', text: /^— t\/s · \$0\.00\/\$0\.00/ })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('atis: the status line and the footer entry show the latest atis-latch value', async ($, on) => {
+  // The value sits far from the file's end, past one read chunk, and an older one comes before it.
+  const filler = JSON.stringify({ type: 'user', text: 'x'.repeat(300 * 1024) }) + '\n'
+  const w: World = { env: { HOME: '/Users/mac' }, transcript: latch('') + latch('9f4d1e78cfdce6ee') + filler }
+  world(on, w)
+  await start($, 'desktop')
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    expect(await ui.find({ type: 'Text', text: / · atis 9f4d1e78$/ })).toBeDefined()
+    await ui.press({ key: 'view-hidden' })
+    const foot = await $.ui.mount({ plugin: 'muxue-meter', surface, ...footer() })
+    expect((await foot.find({ key: 'meter-show' }))?.props.label).toContain(' · atis 9f4d')
+    await foot.press({ key: 'meter-show' })
+    await foot.unmount()
+    await ui.unmount()
+  }
+})
+
+test('atis: the latest value wins, and an empty one shows a word for none', async ($, on) => {
+  world(on, {
+    env: { HOME: '/Users/mac' },
+    store: { cfg: { names: {}, hints: {}, range: '7', acct: 'all', exact: false, lang: 'en' } },
+    transcript: latch('9f4d1e78cfdce6ee') + latch(''),
+  })
+  await start($, 'desktop')
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    expect(await ui.find({ type: 'Text', text: / · atis none$/ })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('atis: nothing is shown without a transcript', async ($, on) => {
+  world(on, { env: { HOME: '/Users/mac' } })
+  await start($, 'desktop')
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    expect(await ui.find({ type: 'Text', text: /atis/ })).toBeUndefined()
     await ui.unmount()
   }
 })

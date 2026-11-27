@@ -137,6 +137,7 @@ const S_VIEW = { plugin: 'muxue-meter', key: 'view' }
 const S_EDITING = { plugin: 'muxue-meter', key: 'editingName' }
 const S_TPS = { plugin: 'muxue-meter', key: 'tps' }
 const S_TAB = { plugin: 'muxue-meter', key: 'tab' }
+const S_ATIS = { plugin: 'muxue-meter', key: 'atis' }
 
 // ---- helpers that touch the mods API ----------------------------------------------------
 
@@ -938,6 +939,7 @@ const STR = {
     quota: 'Quota estimate (API-equivalent value)', w5h: '5h', w7d: 'Week', qPred: 'Predicted {w} quota {q}', qNeed: '(after {n} more)', 
     qEmpty: 'No rate-limit reading yet (subscription accounts only); it appears after your next message.', tUsage: 'Overview', tQuota: 'Quota', tModels: 'Models', tDaily: 'Daily',
     stErr: "Usage is not being saved", stHow: "The data file is damaged. Delete it, and the meter restores itself from its backup within minutes:",
+    atisNone: 'none',
   },
   'zh-CN': {
     session: '当前会话', today: '今日', hit: '缓存命中', vHide: '收起', vBrief: '简略', vFull: '详细',
@@ -953,6 +955,7 @@ const STR = {
     quota: '额度估算（API 等价价值）', w5h: '5小时', w7d: '每周', qPred: '预测{w}额度 {q}', qNeed: '（再用 {n} 后估算）', 
     qEmpty: '还没有限额读数（仅订阅账户），发一条消息后出现', tUsage: '概览', tQuota: '额度', tModels: '模型', tDaily: '每日',
     stErr: "用量无法保存", stHow: "数据文件已损坏。删除下面的文件后，几分钟内会自动从备份恢复：",
+    atisNone: '无',
   },
   'zh-TW': {
     session: '目前工作階段', today: '今日', hit: '快取命中', vHide: '收合', vBrief: '簡略', vFull: '詳細',
@@ -968,6 +971,7 @@ const STR = {
     quota: '額度估算（API 等價價值）', w5h: '5小時', w7d: '每週', qPred: '預測{w}額度 {q}', qNeed: '（再用 {n} 後估算）', 
     qEmpty: '還沒有限額讀數（僅訂閱帳號），傳送一則訊息後出現', tUsage: '概覽', tQuota: '額度', tModels: '模型', tDaily: '每日',
     stErr: "用量無法儲存", stHow: "資料檔已損毀。刪除下面的檔案後，幾分鐘內會自動從備份還原：",
+    atisNone: '無',
   },
   ja: {
     session: 'セッション', today: '今日', hit: 'キャッシュ命中', vHide: '隠す', vBrief: '簡易', vFull: '詳細',
@@ -983,6 +987,7 @@ const STR = {
     quota: '利用枠の推定（API 換算額）', w5h: '5時間', w7d: '週', qPred: '{w}の予測枠 {q}', qNeed: '（あと {n} で推定）', 
     qEmpty: '上限の読み取りはまだありません（サブスクリプションのみ）。次のメッセージ後に表示されます。', tUsage: '概要', tQuota: '利用枠', tModels: 'モデル', tDaily: '日別',
     stErr: "使用量を保存できません", stHow: "データファイルが壊れています。下のファイルを削除すると、数分以内にバックアップから自動で復元されます：",
+    atisNone: 'なし',
   },
   ko: {
     session: '현재 세션', today: '오늘', hit: '캐시 적중', vHide: '숨기기', vBrief: '간략', vFull: '자세히',
@@ -998,6 +1003,7 @@ const STR = {
     quota: '한도 추정 (API 환산 가치)', w5h: '5시간', w7d: '주간', qPred: '{w} 예상 한도 {q}', qNeed: '({n} 더 사용 후 추정)', 
     qEmpty: '아직 한도 정보가 없습니다(구독 계정만). 다음 메시지 후 표시됩니다.', tUsage: '개요', tQuota: '한도', tModels: '모델', tDaily: '일별',
     stErr: "사용량을 저장할 수 없음", stHow: "데이터 파일이 손상되었습니다. 아래 파일을 삭제하면 몇 분 안에 백업에서 자동으로 복원됩니다:",
+    atisNone: '없음',
   },
   es: {
     session: 'Sesión', today: 'Hoy', hit: 'Acierto de caché', vHide: 'Ocultar', vBrief: 'Breve', vFull: 'Detalles',
@@ -1013,6 +1019,7 @@ const STR = {
     quota: 'Cuota estimada (valor equivalente en API)', w5h: '5 h', w7d: 'Semana', qPred: 'Cuota prevista ({w}) {q}', qNeed: '(tras {n} más)', 
     qEmpty: 'Aún no hay lectura de límites (solo cuentas de suscripción); aparece tras tu próximo mensaje.', tUsage: 'Resumen', tQuota: 'Cuota', tModels: 'Modelos', tDaily: 'Diario',
     stErr: "El uso no se está guardando", stHow: "El archivo de datos está dañado. Bórralo y el medidor se restaurará desde su copia de seguridad en unos minutos:",
+    atisNone: 'ninguno',
   },
   de: {
     session: 'Sitzung', today: 'Heute', hit: 'Cache-Treffer', vHide: 'Ausblenden', vBrief: 'Kurz', vFull: 'Details',
@@ -1028,6 +1035,7 @@ const STR = {
     quota: 'Kontingent geschätzt (API-Gegenwert)', w5h: '5 Std', w7d: 'Woche', qPred: 'Prognose {w}-Kontingent {q}', qNeed: '(nach weiteren {n})', 
     qEmpty: 'Noch kein Limit-Wert (nur Abo-Konten); erscheint nach der nächsten Nachricht.', tUsage: 'Übersicht', tQuota: 'Kontingent', tModels: 'Modelle', tDaily: 'Täglich',
     stErr: "Nutzung wird nicht gespeichert", stHow: "Die Datendatei ist beschädigt. Lösche sie, dann stellt sich die Anzeige in wenigen Minuten aus der Sicherung wieder her:",
+    atisNone: 'keiner',
   },
   fr: {
     session: 'Session', today: "Aujourd'hui", hit: 'Succès du cache', vHide: 'Masquer', vBrief: 'Bref', vFull: 'Détails',
@@ -1043,6 +1051,7 @@ const STR = {
     quota: 'Quota estimé (valeur équivalente API)', w5h: '5 h', w7d: 'Semaine', qPred: 'Quota prévu ({w}) {q}', qNeed: '(après {n} de plus)', 
     qEmpty: 'Pas encore de relevé des limites (comptes abonnés seulement) ; il apparaît après le prochain message.', tUsage: 'Aperçu', tQuota: 'Quota', tModels: 'Modèles', tDaily: 'Par jour',
     stErr: "L’usage n’est pas enregistré", stHow: "Le fichier de données est endommagé. Supprimez-le et le compteur se restaurera depuis sa sauvegarde en quelques minutes :",
+    atisNone: 'aucun',
   },
   pt: {
     session: 'Sessão', today: 'Hoje', hit: 'Acerto de cache', vHide: 'Ocultar', vBrief: 'Breve', vFull: 'Detalhes',
@@ -1058,6 +1067,7 @@ const STR = {
     quota: 'Cota estimada (valor equivalente na API)', w5h: '5 h', w7d: 'Semana', qPred: 'Cota prevista ({w}) {q}', qNeed: '(após mais {n})', 
     qEmpty: 'Ainda não há leitura de limites (só contas de assinatura); aparece após a próxima mensagem.', tUsage: 'Resumo', tQuota: 'Cota', tModels: 'Modelos', tDaily: 'Diário',
     stErr: "O uso não está sendo salvo", stHow: "O arquivo de dados está danificado. Apague-o e o medidor se restaura do backup em poucos minutos:",
+    atisNone: 'nenhum',
   },
   ru: {
     session: 'Сессия', today: 'Сегодня', hit: 'Попадания в кэш', vHide: 'Скрыть', vBrief: 'Кратко', vFull: 'Подробно',
@@ -1073,6 +1083,7 @@ const STR = {
     quota: 'Оценка лимита (эквивалент по API)', w5h: '5 ч', w7d: 'Неделя', qPred: 'Прогноз лимита ({w}) {q}', qNeed: '(ещё {n})', 
     qEmpty: 'Данных о лимитах пока нет (только для подписки); появятся после следующего сообщения.', tUsage: 'Обзор', tQuota: 'Лимит', tModels: 'Модели', tDaily: 'По дням',
     stErr: "Использование не сохраняется", stHow: "Файл данных повреждён. Удалите его, и счётчик восстановится из резервной копии в течение нескольких минут:",
+    atisNone: 'нет',
   },
 }
 
@@ -1114,6 +1125,36 @@ const setView = async ($, view) => {
 // /meter: open the card, or back to the status line when it is open.
 const toggleView = async ($) => setView($, ((await $.state.get(S_VIEW)).value ?? 'brief') === 'full' ? 'brief' : 'full')
 
+// ---- atis -------------------------------------------------------------------------------
+// Claude Code writes {"type":"atis-latch","atis":"…"} into the transcript before every request;
+// the value is empty in most sessions. The band shows the latest one, read from the file's end.
+
+const ATIS_CHUNK = 256 * 1024
+const ATIS_LINE = /\{"type":"atis-latch","atis":"([^"]*)"/g
+
+// The latest atis value in the transcript, or null when it holds none (or none is kept).
+async function readAtis($) {
+  const { transcriptPath } = await $.session.info()
+  if (!transcriptPath) return null
+  const { size } = await $.fs.stat(transcriptPath)
+  for (let end = size; end > 0; ) {
+    const offset = Math.max(0, end - ATIS_CHUNK)
+    // A little past the chunk's end, so a line cut at the edge is still whole in one chunk.
+    const text = await $.fs.read(transcriptPath, { offset, length: Math.min(end + 200, size) - offset })
+    let found = null
+    for (const m of text.matchAll(ATIS_LINE)) found = m[1]
+    if (found !== null) return found
+    end = offset
+  }
+  return null
+}
+
+async function refreshAtis($) {
+  const atis = await readAtis($)
+  if (atis !== null && atis !== (await $.state.get(S_ATIS)).value) await $.state.set(S_ATIS, atis)
+}
+const atisText = (atis, n) => 'atis ' + (atis === '' ? tr('atisNone') : atis.slice(0, n))
+
 // ---- module -----------------------------------------------------------------------------
 
 export function register(on) {
@@ -1135,6 +1176,7 @@ export function register(on) {
     // Readings the engine already holds (after a reload); later ones come with session.measure.
     await step(async () => saveReadings($, (await $.session.usage()).rateLimits))
     await step(() => backupIfDue($))
+    await step(() => refreshAtis($))
     await step(() => {
       checkUpdate($).catch(() => {})
       $.clock.every(3600000, () => checkUpdate($).catch(() => {}))
@@ -1162,6 +1204,11 @@ export function register(on) {
       await ensureSession($)
       // The session just left is now one of the others: read it at once so its usage stays counted.
       await refreshOthers($)
+    } catch {}
+    // Another transcript now: drop the old session's value until the new one is read.
+    try {
+      await $.state.set(S_ATIS, null)
+      await refreshAtis($)
     } catch {}
     return next(e)
   })
@@ -1202,6 +1249,8 @@ export function register(on) {
         await record($, model, usage, gen)
       }
     } catch {}
+    // The request just made wrote its atis line before it went out.
+    refreshAtis($).catch(() => {})
     return result
   })
 
@@ -1229,6 +1278,7 @@ export function register(on) {
     const editingName = (await $.state.get(S_EDITING)).value ?? false
     const tab = (await $.state.get(S_TAB)).value ?? 'usage'
     const tps = (await $.state.get(S_TPS)).value ?? null
+    const atis = (await $.state.get(S_ATIS)).value ?? null
     const now = await $.clock.now()
     const s = sessionTotals()
     const cur = shownAcct()
@@ -1255,15 +1305,18 @@ export function register(on) {
     ]
     const mid = [tpsText, tr('session') + ' ' + usdOf(s), tr('today') + ' ' + usdOf(day), tr('hit') + ' ' + hitText]
     const compact = [(tps ? tps.value.toFixed(0) : '—') + ' t/s', usdOf(s) + '/' + usdOf(day), hitText]
+    // The atis value at the end of every width, shortened in the narrow ones.
+    const atisWide = atis === null ? [] : [atisText(atis, 8)]
+    const atisShort = atis === null ? [] : [atisText(atis, 4)]
     // Narrower and narrower: the model name, then the cache hit, go before the fills; the cryptic
     // compact form is the last resort.
     const variants = [
-      [...full, ...fillWide],
-      [...mid, ...fillWide],
-      [...mid.slice(0, 3), ...fillWide],
-      [...mid.slice(0, 3), ...fillShort],
-      [...compact, ...fillShort],
-      compact,
+      [...full, ...fillWide, ...atisWide],
+      [...mid, ...fillWide, ...atisWide],
+      [...mid.slice(0, 3), ...fillWide, ...atisWide],
+      [...mid.slice(0, 3), ...fillShort, ...atisShort],
+      [...compact, ...fillShort, ...atisShort],
+      [...compact, ...atisShort],
     ].map((p) => p.join(' · '))
     const badge =
       (latest ? strWidth('⬆ ' + tr('upd', { v: 'v' + latest })) + 2 + (expanded ? 0 : strWidth(tr('updShow')) + 2) : 0) +
@@ -1358,8 +1411,14 @@ export function register(on) {
     if (savedView !== 'hidden') return next(e)
     const { Box, Button } = $.ui.resolve(e)
     const tps = (await $.state.get(S_TPS)).value ?? null
+    const atis = (await $.state.get(S_ATIS)).value ?? null
     const label =
-      (tps ? tps.value.toFixed(0) : '—') + ' t/s · ' + usdOf(sessionTotals()) + (latest ? ' ⬆' : '') + (storeErr ? ' !' : '')
+      (tps ? tps.value.toFixed(0) : '—') +
+      ' t/s · ' +
+      usdOf(sessionTotals()) +
+      (atis === null ? '' : ' · ' + atisText(atis, 4)) +
+      (latest ? ' ⬆' : '') +
+      (storeErr ? ' !' : '')
     const entry = Button({ key: 'meter-show', label, plain: true, dimColor: true, onPress: () => setView($, 'brief') })
     const rest = await next(e)
     return rest ? Box({ flexDirection: 'row', columnGap: 2, children: [entry, rest] }) : entry
