@@ -4,6 +4,7 @@
 // per-session doc in $.store ("s:<sessionId>") -> aggregated for the band and the pane.
 // Each session writes only its own key, so concurrent sessions never overwrite each other.
 
+import { PRICES } from './prices.js'
 
 const KEEP_DAYS = 40
 
@@ -37,52 +38,32 @@ const FLUSH_MS = 30000
 const BACKUP_EVERY = 30 * 60000
 const BACKUP_CHECK = 5 * 60000
 
-// USD per million tokens: [input, output, cache write (5 min), cache read].
-// Order matters: the first matching pattern wins. Edit here when prices change.
-const PRICES = [
-  [/fable-5-2|mythos-5-2/, 8, 40, 10, 0.2],
-  [/fable-5-1|mythos-5-1/, 10, 50, 12.5, 0.25],
-  [/fable-5|mythos-5/, 10, 50, 12.5, 1],
-  [/opus-5-5/, 4, 20, 5, 0.2],
-  [/opus-5(?!\d)|opus-4-[5-8]/, 5, 25, 6.25, 0.5],
-  [/opus-4-[01]|opus-4(?!-)/, 15, 75, 18.75, 1.5],
-  [/sonnet-5-5/, 2, 10, 2.5, 0.1],
-  [/sonnet-5/, 2, 10, 2.5, 0.2],
-  [/sonnet-4/, 3, 15, 3.75, 0.3],
-  [/haiku-5-5/, 0.1, 0.5, 0.125, 0.01],
-  [/haiku-4-5/, 1, 5, 1.25, 0.1],
-  [/haiku-3-5/, 0.8, 4, 1, 0.08],
-]
-
-// Fast mode is recorded as "<model>@fast". It costs FAST_X times the standard price on the models
-// FAST matches; elsewhere its price is unknown and the row shows as unpriced.
-const FAST = /opus-5/
-const FAST_X = 2
-// Models priced by prompt length: a request whose prompt (input + cache read + cache write) is over
-// the threshold is recorded as "<model>@long" and costs the second set of prices.
-const LONG = [[/haiku-5-5/, 100000, 0.5, 2.5, 0.625, 0.05]]
+// Prices are looked up by the exact version in the model id ("claude-opus-4-5-20251101" is opus-4-5):
+// a version PRICES does not list shows as unpriced instead of borrowing an older one's price.
+// Fast mode is recorded as "<model>@fast", and a request whose prompt (input + cache read + cache
+// write) is over the model's `long` limit as "<model>@long".
+const priceEntry = (id) => {
+  const m = /claude-([a-z]+-\d+)(?:-(\d{1,2}))?(?!\d)/.exec(id)
+  return m ? PRICES[m[2] && m[2] !== '0' ? m[1] + '-' + m[2] : m[1]] : undefined
+}
 const priceOf = (model) => {
-  const [base, tier] = model.split('@')
-  const p = PRICES.find((q) => q[0].test(base))
-  if (!p || !tier) return p
-  if (tier === 'long') {
-    const l = LONG.find((q) => q[0].test(base))
-    return l && [l[0], ...l.slice(2)]
-  }
-  if (tier !== 'fast' || !FAST.test(base)) return undefined
-  return [p[0], ...p.slice(1).map((v) => v * FAST_X)]
+  const [id, tier] = model.split('@')
+  const p = priceEntry(id)
+  if (tier === 'long') return p?.long?.price
+  if (tier === 'fast') return p?.fast
+  return tier ? undefined : p?.std
 }
 const modelKey = (model, usage) => {
   if (usage.speed === 'fast') return model + '@fast'
   const prompt =
     (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0)
-  const l = LONG.find((q) => q[0].test(model))
-  return l && prompt > l[1] ? model + '@long' : model
+  const long = priceEntry(model)?.long
+  return long && prompt > long.over ? model + '@long' : model
 }
 const rowUsd = (model, r) => {
   const p = priceOf(model)
   if (!p) return 0
-  return (r.i * p[1] + r.o * p[2] + r.cw * p[3] + r.cr * p[4]) / 1e6
+  return (r.i * p[0] + r.o * p[1] + r.cw * p[2] + r.cr * p[3]) / 1e6
 }
 
 // ---- formatting -------------------------------------------------------------------------

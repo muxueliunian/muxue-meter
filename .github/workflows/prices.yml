@@ -1,0 +1,72 @@
+name: prices
+
+# Checks hooks/prices.js against the official pricing page. A change is proposed as a pull request,
+# never pushed to main: a push to main is a release.
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+concurrency: prices
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  BRANCH: auto/prices
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Read the pricing page
+        id: update
+        run: |
+          node --test scripts/update-prices.test.mjs
+          node scripts/update-prices.mjs | tee "$RUNNER_TEMP/changes.md"
+          if git diff --quiet; then echo "Prices are up to date."; else echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+      # A pull request opened with GITHUB_TOKEN does not start test.yml, so the plugin is tested here.
+      - name: Test the plugin
+        if: steps.update.outputs.changed
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          claude plugin validate .
+          claude plugin test .
+      - name: Open a pull request
+        if: steps.update.outputs.changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(hooks/prices.js .claude-plugin/plugin.json)
+          version=$(jq -r .version .claude-plugin/plugin.json)
+          title="Update prices from the official pricing page ($version)"
+          if git fetch --depth=1 origin "$BRANCH" && git diff --quiet FETCH_HEAD -- "${files[@]}"; then
+            echo "The branch already holds this update."
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git checkout -b "$BRANCH"
+            git commit -m "$title" -- "${files[@]}"
+            git push --force origin "$BRANCH"
+            git fetch --depth=1 origin "$BRANCH"
+          fi
+          prs=$(gh pr list --head "$BRANCH" --state all --json number,state,headRefOid)
+          open=$(jq -r '[.[] | select(.state == "OPEN")][0].number // empty' <<< "$prs")
+          sha=$(git rev-parse FETCH_HEAD)
+          if [ -n "$open" ]; then
+            gh pr edit "$open" --title "$title" --body-file "$RUNNER_TEMP/changes.md"
+          elif jq -e --arg sha "$sha" 'any(.[]; .headRefOid == $sha)' <<< "$prs" > /dev/null; then
+            echo "The pull request for this update was closed; not opening it again."
+          else
+            gh pr create --base main --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/changes.md"
+          fi

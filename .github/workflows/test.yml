@@ -16,6 +16,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Test the price updater
+        run: node --test scripts/update-prices.test.mjs
       - name: Install Claude Code
         run: npm install -g @anthropic-ai/claude-code
       - name: Validate

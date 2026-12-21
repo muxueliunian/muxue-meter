@@ -800,6 +800,49 @@ test('Haiku 5.5 is priced by prompt length, and Sonnet 5.5 cache reads at $0.10'
   }
 })
 
+test('Opus 5.6, Sonnet 5.6 and fast mode have their own prices, and an unlisted version has none', async ($, on) => {
+  const clock = world(on, { env: { HOME: '/Users/mac', CLAUDE_CODE_ACCOUNT_UUID: 'uuid-desktop' }, store: { cfg: enCfg } })
+  const none = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  const usages: Record<string, any> = {
+    // 1M output at $20 + 10M cache read at $0.20 (Opus 5 would be $25 and $0.50).
+    a: { ...none, model: 'claude-opus-5-6', output_tokens: 1e6, cache_read_input_tokens: 1e7 },
+    // 10M cache read at $0.10 (Sonnet 5 would be $0.20).
+    b: { ...none, model: 'claude-sonnet-5-6', cache_read_input_tokens: 1e7 },
+    // 1M output at $80.
+    c: { ...none, model: 'claude-fable-5-2', output_tokens: 1e6, speed: 'fast' },
+    // Dated ids: Opus 4.5 at $25, Opus 4 at $75.
+    d: { ...none, model: 'claude-opus-4-5-20251101', output_tokens: 1e6 },
+    e: { ...none, model: 'claude-opus-4-20250514', output_tokens: 1e6 },
+    // Not in the table: no price, rather than Opus 5's.
+    f: { ...none, model: 'claude-opus-5-99', output_tokens: 1e6 },
+  }
+  on('turn.step', async function* ($: any, e: any, next: any) {
+    const usage = usages[e.turnId]
+    yield { kind: 'text', index: 0, text: 'x' }
+    await clock.advance(1000)
+    yield { kind: 'stop', stopReason: 'end_turn', usage }
+    return { turnId: e.turnId, index: 0, answer: 'x', toolUses: [], stopReason: 'end_turn', usage }
+  } as any)
+  await start($, 'desktop')
+  for (const turnId of Object.keys(usages)) {
+    const stream: any = $.turn.step({ turnId, index: 0, model: usages[turnId].model, messageCount: 1 } as any)
+    for await (const _ of stream) {
+    }
+    await stream.result
+  }
+  // (20 + 2) + 1 + 80 + 25 + 75
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface, ...band() })
+    expect(await ui.find({ type: 'Text', text: /Session ≥\$203/ })).toBeDefined()
+    await ui.press({ key: 'view-full' })
+    await ui.press({ key: 'tab-models' })
+    expect(await ui.find({ type: 'Text', text: /opus-5-99 ⚠/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /(opus-5-6|sonnet-5-6|fable-5-2|opus-4).* ⚠/ })).toBeUndefined()
+    await ui.press({ key: 'view-brief' })
+    await ui.unmount()
+  }
+})
+
 test('Fable 5.2 and Mythos 5.2 are priced at $8 / $40, cache read $0.20', async ($, on) => {
   const clock = world(on, { env: { HOME: '/Users/mac', CLAUDE_CODE_ACCOUNT_UUID: 'uuid-desktop' }, store: { cfg: enCfg } })
   const usages: Record<string, any> = {

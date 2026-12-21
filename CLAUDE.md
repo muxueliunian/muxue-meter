@@ -6,9 +6,13 @@
 - `.claude-plugin/plugin.json`：清单（name / version / description）
 - `hooks/hooks.json`：`{ "modules": ["./register.js"] }`，只写一个模块路径
 - `hooks/register.js`：导出 `register(on, options)`，所有逻辑都在这里
+- `hooks/prices.js`：价格表，由 `scripts/update-prices.mjs` 生成，不要手改
+- `scripts/update-prices.mjs`：解析官方价格页，重写 `hooks/prices.js` 并把 `plugin.json` 的补丁版本号加 1；页面有认不出的内容就报错、不写文件
 - `types/index.d.ts`：`$.state` 的类型契约
 - `tests/*.test.ts`：`claude plugin test .` 运行的测试
+- `scripts/update-prices.test.mjs`：更新脚本的测试，用 `node --test scripts/update-prices.test.mjs` 运行
 - `.github/workflows/test.yml`：在 Windows / macOS / Linux 上跑 validate 和 test
+- `.github/workflows/prices.yml`：每天运行更新脚本，有变化时推到 `auto/prices` 分支并开 PR
 
 ## API 约定
 - hook 签名统一为 `($, e, next)`；不处理的事件必须 `return next(e)`
@@ -35,6 +39,10 @@
 - `$.store` 按插件名隔离：改 `plugin.json` 的 `name` 会读不到旧数据，必须写迁移（参考 `migrateStore`）
 - 共享配置 `cfg` 只能经 `updateCfg` 修改（先读最新存储再改），避免多会话互相覆盖
 - 路径只用 `/` 拼接，home 目录取 `USERPROFILE` 或 `HOME`，保证 Windows 与 macOS / Linux 都能用
+
+## 价格
+- 按模型 id 里的完整版本号精确匹配；表里没有的版本显示“无价格”，不要让它落到旧版本的价格上
+- 官方页面删掉的模型保留在表里，历史用量还要用它计价
 
 ## 发版
 - 版本号只在 `.claude-plugin/plugin.json` 的 `version`，插件运行时自己读取
