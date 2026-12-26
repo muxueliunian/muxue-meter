@@ -24,10 +24,11 @@ const MAX_TPS = 1000
 // account so the span between readings can be cut out; buckets older than the longest window are
 // dropped. Below MIN_PCT points the rise is too coarse to divide by, and the last good estimate is
 // shown instead.
-const BUCKET_MS = 5 * 60000
+export const BUCKET_MS = 5 * 60000
 const WINDOWS = { five_hour: 5 * 3600000, seven_day: 7 * 86400000 }
 const BUCKET_KEEP_MS = WINDOWS.seven_day + 86400000
 const MIN_PCT = 5
+export const EST_V = 2 // the way of estimating a saved estimate was made in; raised when an old one is no longer good
 
 // Writes. The engine keeps the whole store in one file and rewrites it on every set; a crash or
 // power cut soon after a write can leave that file zero-filled, and the engine then refuses every
@@ -53,17 +54,18 @@ const priceOf = (model) => {
   if (tier === 'fast') return p?.fast
   return tier ? undefined : p?.std
 }
-const modelKey = (model, usage) => {
+export const modelKey = (model, usage) => {
   if (usage.speed === 'fast') return model + '@fast'
   const prompt =
     (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0)
   const long = priceEntry(model)?.long
   return long && prompt > long.over ? model + '@long' : model
 }
-const rowUsd = (model, r) => {
+export const rowUsd = (model, r) => {
   const p = priceOf(model)
   if (!p) return 0
-  return (r.i * p[0] + r.o * p[1] + r.cw * p[2] + r.cr * p[3]) / 1e6
+  const c1 = r.c1 || 0
+  return (r.i * p[0] + r.o * p[1] + (r.cw - c1) * p[2] + r.cr * p[3] + c1 * p[4]) / 1e6
 }
 
 // ---- formatting -------------------------------------------------------------------------
@@ -81,7 +83,9 @@ const shortModel = (m) => m.replace(/^claude-/, '')
 
 // ---- state ------------------------------------------------------------------------------
 
-const emptyRow = () => ({ i: 0, o: 0, cr: 0, cw: 0, n: 0, gms: 0, gtok: 0 })
+// Tokens: i uncached input, o output, cr cache read, cw cache write, c1 the part of cw written for an
+// hour (see cacheTtl); n requests; gms and gtok the time and tokens the speed is measured over.
+const emptyRow = () => ({ i: 0, o: 0, cr: 0, cw: 0, c1: 0, n: 0, gms: 0, gtok: 0 })
 const emptyTotals = () => ({ ...emptyRow(), usd: 0 })
 // Two { model: row } maps, and two bucket cells, added together.
 const sumRows = (x, y) => {
@@ -92,13 +96,19 @@ const sumRows = (x, y) => {
   }
   return out
 }
-const sumCell = (x, y) => ({ u: (x.u || 0) + (y.u || 0), ...(x.x || y.x ? { x: 1 } : {}) })
+const sumCell = (x, y) => ({
+  u: (x.u || 0) + (y.u || 0),
+  ...(x.x || y.x ? { x: 1 } : {}),
+  ...(x.s && y.s ? { s: [...x.s, ...y.s] } : {}),
+})
 
 let sid = null // current session id
 // This session: days[day][acct][model] = row; b[bucket][acct] = { u: usd, x: 1 if a model had no
-// price }; rl[acct][kind] = { p: percentUsed, r: resetsAt ms, at }, the latest reading; base[acct][kind]
-// = this session's first reading of that window; est[acct][kind] = { q, r, at, d }, the last estimate
-// made. src (beside them): where the session's account came from, 'env' or 'file' (see readAccount).
+// price, s: [[time, usd], ...], what u is made of, while an estimate may have to cut the bucket (see
+// dropSpends) }; rl[acct][kind] = { p: percentUsed, r: resetsAt ms, at }, the latest reading, at the
+// time it was true (see readingTime); base[acct][kind] = this session's first reading of that window;
+// est[acct][kind] = { q, r, at, d }, the last estimate made. src (beside them): where the session's
+// account came from, 'env' or 'file' (see readAccount).
 const emptyDoc = () => ({ days: {}, b: {}, rl: {}, base: {}, est: {} })
 let doc = emptyDoc()
 let lastTurnAcct = null // account of the last recorded response: the rate-limit readings are its
@@ -111,6 +121,8 @@ let flushTimer = null
 let lastFullRefresh = 0
 let storeErr = null // why the last $.store call failed, or null while the store works
 let docLoaded = false // this session's saved doc has been read (see loadDoc)
+let answered = false // a response has been recorded since the plugin was loaded
+let lastAnswer = null // { heard, end }: when the last finished response began and ended
 
 // UI state lives in $.state so a hot reload keeps it (module variables start over).
 // Declared in types/index.d.ts. A read while drawing subscribes the drawing to the value.
@@ -286,7 +298,22 @@ async function flush($) {
   lastFlush = await $.clock.now()
   const old = Math.floor((lastFlush - BUCKET_KEEP_MS) / BUCKET_MS)
   for (const k of Object.keys(doc.b)) if (Number(k) < old) delete doc.b[k]
+  dropSpends(lastFlush)
   await storeSet($, 's:' + sid, { upd: lastFlush, ...doc })
+}
+// An estimate cuts only the buckets that hold a reading, so the single spends are kept for those and
+// for the last hour (another session's reading may still turn up there); elsewhere the sum will do.
+function dropSpends(now) {
+  const cut = new Set()
+  for (const s of [...Object.values(others), doc]) {
+    for (const f of [s.base, s.rl]) {
+      for (const byKind of Object.values(f || {})) for (const v of Object.values(byKind)) cut.add(Math.floor(v.at / BUCKET_MS))
+    }
+  }
+  for (const [k, byAcct] of Object.entries(doc.b)) {
+    if ((Number(k) + 1) * BUCKET_MS > now - 3600000 || cut.has(Number(k))) continue
+    for (const cell of Object.values(byAcct)) delete cell.s
+  }
 }
 // Write at most every FLUSH_MS, and always once more after the last change.
 function scheduleFlush($) {
@@ -482,9 +509,59 @@ async function checkUpdate($) {
   }
 }
 
+// ---- cache lifetime ---------------------------------------------------------------------
+// A cache write costs more when it is kept for an hour than for five minutes. The response says how
+// much was written for each; should the engine not pass that on, it follows from what Claude Code asks
+// for, in its order (code.claude.com/docs/en/prompt-caching): the variable that forces 5m, the main
+// conversation's or the subagents' own variable, their setting, the variable that asks for 1h, and the
+// default, 1h only for the main conversation of a subscription within its plan. Read again for every
+// request, so a changed setting counts from the next one. A lifetime set in one subagent's own file
+// (experimental.cacheTtl) is not seen here.
+
+const isOn = (v) => /^(1|true|yes|on)$/i.test(v || '')
+async function cacheTtl($, isSub) {
+  if (isOn(await $.env.get('FORCE_PROMPT_CACHING_5M'))) return '5m'
+  let settings = {}
+  try {
+    settings = (await $.settings.read()) || {}
+  } catch {}
+  const asked = isSub
+    ? [await $.env.get('CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL'), settings.subagentPromptCacheTtl]
+    : [await $.env.get('CLAUDE_CODE_PROMPT_CACHE_TTL'), settings.promptCacheTtl]
+  const ttl = asked.find((v) => v === '5m' || v === '1h')
+  if (ttl) return ttl
+  if (isOn(await $.env.get('ENABLE_PROMPT_CACHING_1H'))) return '1h'
+  return !isSub && (await withinPlan($, settings)) ? '1h' : '5m'
+}
+// Whether requests are paid by a subscription's plan: it has rate-limit windows, none of them full (past
+// that they draw on usage credits). Before the first response there is no reading to go by: then an
+// account is taken for a subscription's unless an API key or another provider is set up.
+async function withinPlan($, settings) {
+  const windows = ((await $.session.usage()).rateLimits || []).filter((w) => WINDOWS[w.kind])
+  if (windows.length) {
+    const now = await $.clock.now()
+    return !windows.some((w) => w.percentUsed >= 100 && Date.parse(w.resetsAt || '') > now)
+  }
+  if (answered || settings.apiKeyHelper) return false
+  const other =
+    (await $.env.get('ANTHROPIC_API_KEY')) ||
+    (await $.env.get('ANTHROPIC_AUTH_TOKEN')) ||
+    (await $.env.get('CLAUDE_CODE_USE_BEDROCK')) ||
+    (await $.env.get('CLAUDE_CODE_USE_VERTEX')) ||
+    (await $.env.get('CLAUDE_CODE_USE_FOUNDRY'))
+  return !other && (await currentAccount($)) !== 'unknown'
+}
+async function hourWrites($, usage, isSub) {
+  const cw = usage.cache_creation_input_tokens || 0
+  if (!cw) return 0
+  const told = usage.cache_creation?.ephemeral_1h_input_tokens
+  if (typeof told === 'number') return Math.min(told, cw)
+  return (await cacheTtl($, isSub)) === '1h' ? cw : 0
+}
+
 // ---- recording --------------------------------------------------------------------------
 
-async function record($, model, usage, gen) {
+async function record($, model, usage, gen, isSub) {
   if (!usage) return
   await ensureSession($)
   const day = await today($)
@@ -492,23 +569,27 @@ async function record($, model, usage, gen) {
   // rate-limit readings that follow it, belong to the new account.
   acctReadAt = 0
   const acct = await currentAccount($)
+  const spent = {
+    i: usage.input_tokens || 0,
+    o: usage.output_tokens || 0,
+    cr: usage.cache_read_input_tokens || 0,
+    cw: usage.cache_creation_input_tokens || 0,
+    c1: await hourWrites($, usage, isSub),
+    n: 1,
+  }
+  answered = true
+  const now = await $.clock.now()
   const byAcct = (doc.days[day] ||= {})
   const byModel = (byAcct[acct] ||= {})
   const row = (byModel[model] ||= emptyRow())
-  row.i += usage.input_tokens || 0
-  row.o += usage.output_tokens || 0
-  row.cr += usage.cache_read_input_tokens || 0
-  row.cw += usage.cache_creation_input_tokens || 0
-  row.n += 1
+  for (const [k, v] of Object.entries(spent)) row[k] = (row[k] || 0) + v
   if (acct !== 'unknown') {
-    const bucket = (doc.b[Math.floor((await $.clock.now()) / BUCKET_MS)] ||= {})
-    const cell = (bucket[acct] ||= { u: 0 })
-    cell.u += rowUsd(model, {
-      i: usage.input_tokens || 0,
-      o: usage.output_tokens || 0,
-      cr: usage.cache_read_input_tokens || 0,
-      cw: usage.cache_creation_input_tokens || 0,
-    })
+    const bucket = (doc.b[Math.floor(now / BUCKET_MS)] ||= {})
+    const cell = (bucket[acct] ||= { u: 0, s: [] })
+    const usd = rowUsd(model, spent)
+    cell.u += usd
+    // A cell from before 0.7.11 has no list, and one that held only the newer spends would pass for all.
+    cell.s?.push([now, usd])
     if (!priceOf(model)) cell.x = 1
     lastTurnAcct = acct
   }
@@ -622,7 +703,7 @@ const clash = (r1, r2) => !sameWindow({ r: r1 }, { r: r2 }) && Math.abs(r1 - r2)
 const ENV_VOTE = 1000
 
 // Map(doc -> { acct: true account, or null when unknown }) for the docs filed under a wrong one.
-function acctFixes(docs) {
+export function acctFixes(docs) {
   const claims = []
   for (const s of docs) {
     const accts = new Set([...Object.keys(s.rl || {}), ...Object.keys(s.base || {})])
@@ -673,7 +754,7 @@ function acctFixes(docs) {
 
 // A copy of a doc with each fixed account's entries filed under the true one (or, for an unknown
 // one, its tokens kept and its quota data dropped).
-function refiled(s, fix) {
+export function refiled(s, fix) {
   // Tokens of an account whose true one is unknown stay where they are.
   const known = Object.fromEntries(Object.entries(fix).filter(([, to]) => to))
   // Built from the source keys, so a swap (a -> b, b -> a) does not move an entry twice.
@@ -736,51 +817,62 @@ const shownAcct = () => {
   return to === undefined ? curAcct : to || 'unknown'
 }
 
-// The value an account recorded in buckets overlapping [start, end], over every session.
-function windowUsd(acct, start, end) {
+// The value an account recorded after start, up to end, over every session. The buckets holding the
+// two are cut by their single spends; one without them (from before 0.7.11) counts whole at the end,
+// and not at all at the start.
+function windowUsd(docs, acct, start, end) {
   let usd = 0
-  let unpriced = false
   const lo = Math.floor(start / BUCKET_MS)
   const hi = Math.floor(end / BUCKET_MS)
-  for (const s of allDocs()) {
+  for (const s of docs) {
     for (const [k, byAcct] of Object.entries(s.b || {})) {
       const n = Number(k)
       const c = byAcct[acct]
       if (!c || n < lo || n > hi) continue
-      usd += c.u || 0
-      if (c.x) unpriced = true
+      if (c.s && (n === lo || n === hi)) {
+        for (const [at, u] of c.s) if (at > start && at <= end) usd += u
+      } else if (n > lo) {
+        usd += c.u || 0
+      }
     }
   }
-  return { usd, unpriced }
+  return usd
 }
 // The newest of a field's entries for an account and window, over every session.
 const newest = (field, acct, kind) =>
   allDocs()
     .map((s) => s[field]?.[acct]?.[kind])
-    // An estimate without d (delta) is from before 0.5.1, which could divide the whole window,
-    // usage it never saw included, by its fill: those are left out. So is one made for another
-    // account (a) than the one it is filed under.
-    .filter((v) => v && typeof v.at === 'number' && (field !== 'est' || (v.d && (v.a ?? acct) === acct)))
+    // An estimate whose d is not EST_V was made by an older way of estimating that could be far off:
+    // those are left out. So is one made for another account (a) than the one it is filed under.
+    .filter((v) => v && typeof v.at === 'number' && (field !== 'est' || (v.d === EST_V && (v.a ?? acct) === acct)))
     .sort((a, b) => b.at - a.at)[0] || null
 
 // Two readings of the same window: resetsAt may move by a few seconds between responses.
 const sameWindow = (a, b) => Math.abs(a.r - b.r) < 10 * 60000
 // Every reading any session kept of this window, oldest first.
-const readingsOf = (acct, kind, rd) =>
-  allDocs()
+const readingsOf = (docs, acct, kind, rd) =>
+  docs
     .flatMap((s) => [s.base?.[acct]?.[kind], s.rl?.[acct]?.[kind]])
     .filter((v) => v && typeof v.at === 'number' && typeof v.p === 'number' && sameWindow(v, rd))
     .sort((a, b) => a.at - b.at || a.p - b.p)
-// When the window was last reset early (a reset card): its fill fell while resetsAt stayed put,
-// so the value recorded before it belongs to the old fill. 0 when it never was.
+// Whether a fill that went from one value to a lower one was emptied (a reset card). Sessions running
+// side by side can disagree by a point or so, which is not that.
+const emptied = (from, to) => to < from && (to === 0 || from - to >= MIN_PCT)
+// When the window was last reset early: its fill was emptied while resetsAt stayed put, so the
+// value recorded before it belongs to the old fill. 0 when it never was.
 function resetAt(rds) {
   let at = 0
-  for (let i = 1; i < rds.length; i++) if (rds[i].p < rds[i - 1].p) at = rds[i].at
+  let top = 0
+  for (const v of rds) {
+    const reset = emptied(top, v.p)
+    if (reset) at = v.at
+    top = reset ? v.p : Math.max(top, v.p)
+  }
   return at
 }
 // The earliest reading of this window since its last early reset.
-const baseline = (acct, kind, rd) => {
-  const rds = readingsOf(acct, kind, rd)
+const baseline = (docs, acct, kind, rd) => {
+  const rds = readingsOf(docs, acct, kind, rd)
   const since = resetAt(rds)
   return rds.find((v) => v.at >= since) || null
 }
@@ -790,17 +882,20 @@ const baseline = (acct, kind, rd) => {
 // the first reading the plugin may not have been recording (no session open, or usage elsewhere,
 // such as claude.ai, that fills the same window), and the window's start is known only roughly.
 // No estimate until the rise is MIN_PCT points, or with nothing recorded.
-function estimate(acct, kind, rd) {
-  const base = baseline(acct, kind, rd)
+export function estimate(docs, acct, kind, rd) {
+  const base = baseline(docs, acct, kind, rd)
   if (!base) return { q: null }
-  // The bucket holding the baseline is left out: the response that moved the fill to it is there.
-  const from = (Math.floor(base.at / BUCKET_MS) + 1) * BUCKET_MS
   const pts = rd.p - base.p
-  const { usd } = from <= rd.at ? windowUsd(acct, from, rd.at) : { usd: 0 }
+  const usd = windowUsd(docs, acct, base.at, rd.at)
   if (pts >= MIN_PCT && usd > 0) return { q: usd / (pts / 100) }
   // How many more points of fill until there is enough to divide by.
   return { q: null, need: pts < MIN_PCT ? Math.round((MIN_PCT - pts) * 10) / 10 : 0 }
 }
+
+// When the readings that arrive now were true. The engine passes them on when a response ends, but
+// they came with its headers, as it began: after a response of several minutes they are that old, and
+// another session may have read a higher fill since. Any other reading is taken as current.
+const readingTime = (now) => (lastAnswer && now - lastAnswer.end < 10000 ? lastAnswer.heard : now)
 
 // Readings belong to the account that made the last response; before any response in this
 // session (a reading the engine still holds from startup), to the session's account.
@@ -809,30 +904,33 @@ async function saveReadings($, rateLimits) {
   if (acct === 'unknown' || !Array.isArray(rateLimits)) return
   await ensureSession($)
   const now = await $.clock.now()
-  let changed = false
+  const at = readingTime(now)
+  const changed = new Set()
   for (const rl of rateLimits) {
     const r = Date.parse(rl?.resetsAt || '')
     if (!WINDOWS[rl?.kind] || !Number.isFinite(r) || typeof rl.percentUsed !== 'number') continue
-    const rd = { p: rl.percentUsed, r, at: now }
+    const rd = { p: rl.percentUsed, r, at }
     const last = doc.rl[acct]?.[rl.kind]
+    // Overtaken: a request that began later (a subagent's) has already brought a newer reading.
+    if (last && last.at > at) continue
     ;(doc.rl[acct] ||= {})[rl.kind] = rd
     const base = (doc.base[acct] ||= {})
-    // A new window, or the same one reset early (its fill fell): start over from this reading.
-    const reset = last && sameWindow(last, rd) && rd.p < last.p
+    // A new window, or the same one reset early: start over from this reading.
+    const reset = last && sameWindow(last, rd) && emptied(last.p, rd.p)
     if (!base[rl.kind] || !sameWindow(base[rl.kind], rd) || reset) base[rl.kind] = rd
-    changed = true
+    changed.add(rl.kind)
   }
-  if (!changed) return
+  if (!changed.size) return
   dataVersion++
   // Estimated under the account the readings really belong to (see acctFixes), kept under this
   // session's own label like the rest of its doc.
   allDocs()
   const to = viewMemo.fixes.get(doc)?.[acct]
   const real = to === undefined ? acct : to
-  for (const [kind, rd] of real ? Object.entries(doc.rl[acct]) : []) {
-    if (rd.at !== now) continue
-    const { q } = estimate(real, kind, rd)
-    if (q !== null) (doc.est[acct] ||= {})[kind] = { q, r: rd.r, at: now, d: 1, a: real }
+  for (const kind of real ? changed : []) {
+    const rd = doc.rl[acct][kind]
+    const { q } = estimate(allDocs(), real, kind, rd)
+    if (q !== null) (doc.est[acct] ||= {})[kind] = { q, r: rd.r, at: now, d: EST_V, a: real }
   }
   dataVersion++
   scheduleFlush($)
@@ -852,7 +950,7 @@ function quotaRows(acct, now) {
     const live = rd && rd.r > now ? rd : null
     const prev = newest('est', acct, kind)
     if (!live && !prev) continue
-    rows.push({ kind, live, est: live ? estimate(acct, kind, live) : null, prev })
+    rows.push({ kind, live, est: live ? estimate(allDocs(), acct, kind, live) : null, prev })
   }
   quotaMemo.set(key, rows)
   return rows
@@ -1204,6 +1302,7 @@ export function register(on) {
 
   on('turn.step', async function* ($, e, next) {
     let first = 0
+    let heard = 0
     let stopAt = 0
     let stopUsage = null
     const stream = next(e)
@@ -1212,11 +1311,15 @@ export function register(on) {
         // Timing starts at the response's first chunk of any kind (the engine's envelope included),
         // not its first text: thinking that is not streamed as text would otherwise drop out of
         // the time while its tokens stay in output_tokens, and the speed would come out tenfold.
-        if (!first && c.kind !== 'stop') {
-          first = await $.clock.now()
-        } else if (c.kind === 'stop') {
+        if (c.kind === 'stop') {
           stopAt = await $.clock.now()
           stopUsage = c.usage
+          lastAnswer = { heard: heard || first || stopAt, end: stopAt }
+        } else if (!first) {
+          first = await $.clock.now()
+        } else if (!heard) {
+          // The first chunk can be the engine's own, from before the response's headers.
+          heard = await $.clock.now()
         }
       } catch {}
       yield c
@@ -1227,7 +1330,7 @@ export function register(on) {
       if (usage) {
         const gen = first && stopAt ? { ms: stopAt - first } : null
         const model = modelKey(usage.model || e.model, usage)
-        await record($, model, usage, gen)
+        await record($, model, usage, gen, !!e.agentId)
       }
     } catch {}
     // The request just made wrote its atis line before it went out.

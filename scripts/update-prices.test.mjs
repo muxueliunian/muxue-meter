@@ -25,15 +25,15 @@ Notes.
 
 test('reads standard, long-prompt and fast prices', () => {
   assert.deepEqual(parsePage(PAGE), {
-    'mythos-5-2': { std: [8, 40, 10, 0.2] },
-    'opus-5-6': { std: [4, 20, 5, 0.2], fast: [8, 40, 10, 0.4] },
-    'sonnet-4-5': { std: [3, 15, 3.75, 0.3] },
-    'haiku-5-5': { std: [0.1, 0.5, 0.125, 0.01], long: { over: 100000, price: [0.5, 2.5, 0.625, 0.05] } },
+    'mythos-5-2': { std: [8, 40, 10, 0.2, 16] },
+    'opus-5-6': { std: [4, 20, 5, 0.2, 8], fast: [8, 40, 10, 0.4, 16] },
+    'sonnet-4-5': { std: [3, 15, 3.75, 0.3, 6] },
+    'haiku-5-5': { std: [0.1, 0.5, 0.125, 0.01, 0.2], long: { over: 100000, price: [0.5, 2.5, 0.625, 0.05, 1] } },
   })
 })
 
 test('keeps what the page dropped, and an unchanged page changes nothing', async () => {
-  const old = { 'haiku-3-5': { std: [0.8, 4, 1, 0.08] }, 'opus-5-6': { std: [5, 25, 6.25, 0.5] } }
+  const old = { 'haiku-3-5': { std: [0.8, 4, 1, 0.08, 1.6] }, 'opus-5-6': { std: [5, 25, 6.25, 0.5, 10] } }
   const now = merge(old, parsePage(PAGE))
   assert.deepEqual(now['haiku-3-5'], old['haiku-3-5'])
   assert.equal(changes(old, now).length, 4)
@@ -46,6 +46,7 @@ test('refuses a page it does not recognise', () => {
   const broken = {
     'renamed heading': ['## Model pricing', '## Models'],
     'renamed column': ['Cache hits and refreshes', 'Cache reads'],
+    'renamed 1h column': ['1h cache writes', 'Long cache writes'],
     'fast table gone': ['### Fast mode pricing', '### Fast'],
     'other price format': ['$4 / MTok', 'from $4 / MTok'],
     'unknown model name': ['Claude Opus 5.6 |', 'Claude Next |'],

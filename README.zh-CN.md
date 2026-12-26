@@ -15,6 +15,8 @@ opus-5-5 97.7 tok/s · 当前会话 $2.29 · 今日 $2.10 · 缓存命中 97.65%
 - 状态条和详情卡按可用宽度自适应：宽度够时完整显示，窄时自动收缩
 - 界面支持 10 种语言，默认跟随系统，也可以在详情卡右上角手动切换
 - 价值按 API 单价换算，价格表在 `hooks/prices.js`，GitHub Actions 每天与[官方价格页](https://platform.claude.com/docs/en/about-claude/pricing)核对，有变化时自动开 PR 更新；表里没有的模型显示“无价格”；fast 模式按官方 fast 价格计价；Haiku 5.5 提示超过 10 万 token 的请求按高档价格计价，并单独显示为 `haiku-5-5@long`
+- 缓存写入按保留时长计价：订阅内主会话默认 1 小时档，subagent 默认 5 分钟档；自动读取 `promptCacheTtl`、`subagentPromptCacheTtl` 设置和对应的环境变量，改了之后从下一次请求起生效
+- 0.7.11 之前的记录把缓存写入都按 5 分钟档计价，可运行 `node scripts/recount.mjs --write` 按本机会话记录重算
 - 数据保存在 `~/.claude/plugins/store/`，不在本仓库里；每个会话只写自己的 key，多会话并行不会互相覆盖
 - 断电或崩溃可能损坏数据文件，所以最多每 30 秒写一次，并每 30 分钟在 `~/.claude/muxue-meter-backup/` 保留两份轮换备份。文件损坏时界面会显示“用量无法保存”，详细视图里列出要删除的文件；删除后几分钟内会自动从备份恢复
 - 账户：用账户 uuid 的 SHA-256 前 8 位区分（桌面版取环境变量 `CLAUDE_CODE_ACCOUNT_UUID`，CLI 取 `~/.claude.json`，设置了 `CLAUDE_CONFIG_DIR` 时取该目录下的 `.claude.json`），不保存 uuid 原文；为了能认出账户，会保存打码后的邮箱（如 `al…@example.com`），可改名覆盖
@@ -66,5 +68,6 @@ git pull
 
 - 只统计安装之后的用量
 - 额度估算只统计本插件记录的 CLI / App 用量（claude.ai 网页等不计入）；额度按 API 价格换算，模型比例变化时估算会漂移
+- 单个 subagent 文件里的 `experimental.cacheTtl` 读取不到，仍按上面的设置计价
 - TPS 是 `output_tokens ÷（首个内容分片到响应结束的时间）`，生成不足 0.2 秒或不足 20 token 的请求不计入
 - 0.4.0 之前插件名为 `usage-panel`，首次启动时会自动迁移旧数据

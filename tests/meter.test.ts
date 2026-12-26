@@ -39,6 +39,8 @@ type World = {
   written?: { path: string; text: string }[]
   // The session's transcript, at TRANSCRIPT; none kept when left out.
   transcript?: string
+  // The merged settings, as $.settings.read answers them.
+  settings?: Record<string, unknown>
 }
 
 const TRANSCRIPT = '/Users/me/.claude/projects/work/session-1.jsonl'
@@ -98,6 +100,7 @@ function world(on: On, w: World) {
     const { Box, Text } = $.ui.resolve(e)
     return e.component === 'SessionMode' ? Text({ children: [e.props.modes.join(' & ')] }) : Box({ children: [] })
   })
+  on('settings.read', () => ({ value: w.settings ?? {} }))
   on('session.id', () => ({ value: 'session-1' }))
   on('fs.read', ($, e) => {
     const hit = Object.keys(files).find((k) => e.path.replace(/\\/g, '/').endsWith(k))
@@ -468,7 +471,7 @@ test('quota: a resumed session keeps its own saved estimate', async ($, on) => {
     env: { HOME: '/Users/mac', CLAUDE_CODE_ACCOUNT_UUID: 'uuid-desktop' },
     store: {
       cfg: enCfg,
-      's:session-1': { upd: NOW - 6 * H, days: {}, b: {}, est: { [id]: { five_hour: { q: 42, r: NOW - 5 * H, at: NOW - 6 * H, d: 1 } } } },
+      's:session-1': { upd: NOW - 6 * H, days: {}, b: {}, est: { [id]: { five_hour: { q: 42, r: NOW - 5 * H, at: NOW - 6 * H, d: 2 } } } },
     },
   })
   await start($, 'desktop')
@@ -1143,4 +1146,182 @@ test('a session resumed while the store was broken keeps its earlier usage once 
   const last = JSON.parse(written[written.length - 1].text).data['s:session-1']
   const outTokens = Object.values(last.days as Record<string, any>).reduce((n, byAcct) => n + byAcct[id]['claude-sonnet-5-5'].o, 0)
   expect(outTokens).toBe(200000)
+})
+
+// ---- cache lifetime ----------------------------------------------------------------------
+
+// Answers every step with what `answers` holds under its turnId: the usage, and how long it takes
+// after its headers (ms, a second when left out).
+function answering(on: On, clock: any, answers: Record<string, { usage: any; ms?: number }>) {
+  on('turn.step', async function* ($: any, e: any, next: any) {
+    const { usage, ms = 1000 } = answers[e.turnId]
+    yield { kind: 'text', index: 0, text: 'x' }
+    yield { kind: 'text', index: 0, text: 'y' }
+    await clock.advance(ms)
+    yield { kind: 'stop', stopReason: 'end_turn', usage }
+    return { turnId: e.turnId, index: 0, answer: 'x', toolUses: [], stopReason: 'end_turn', usage }
+  } as any)
+}
+const step = async ($: any, turnId: string, agentId?: string) => {
+  const stream: any = $.turn.step({ turnId, index: 0, model: 'claude-opus-5-6', messageCount: 1, ...(agentId ? { agentId } : {}) } as any)
+  for await (const _ of stream) {
+  }
+  await stream.result
+}
+const opus = (more: Record<string, unknown>) => ({
+  model: 'claude-opus-5-6', input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, ...more,
+})
+
+// 1M tokens written to the cache by Opus 5.6: $5 for five minutes, $8 for an hour.
+const PLAN = [{ kind: 'five_hour', percentUsed: 10, resetsAt: iso(NOW + 3 * H) }]
+const ACCOUNT = { HOME: '/Users/mac', CLAUDE_CODE_ACCOUNT_UUID: 'uuid-desktop' }
+const SUB_1H = 'CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL'
+const CACHE_CASES: [string, Partial<World>, { main: number; sub: number }][] = [
+  ['a subscription by default', { rateLimits: PLAN }, { main: 8, sub: 5 }],
+  ['subagents set to 1h', { rateLimits: PLAN, settings: { subagentPromptCacheTtl: '1h' } }, { main: 8, sub: 8 }],
+  ['the variable over the setting', { rateLimits: PLAN, settings: { subagentPromptCacheTtl: '5m' }, env: { ...ACCOUNT, [SUB_1H]: '1h' } }, { main: 8, sub: 8 }],
+  ['an unknown value is ignored', { rateLimits: PLAN, settings: { subagentPromptCacheTtl: '2h', promptCacheTtl: '5m' } }, { main: 5, sub: 5 }],
+  ['5m forced over everything', { rateLimits: PLAN, settings: { subagentPromptCacheTtl: '1h' }, env: { ...ACCOUNT, FORCE_PROMPT_CACHING_5M: '1' } }, { main: 5, sub: 5 }],
+  ['1h asked for without a subscription', { env: { ...ACCOUNT, ANTHROPIC_API_KEY: 'k', ENABLE_PROMPT_CACHING_1H: '1' } }, { main: 8, sub: 8 }],
+  ['an API key', { env: { ...ACCOUNT, ANTHROPIC_API_KEY: 'k' } }, { main: 5, sub: 5 }],
+  ['usage credits, the window full', { rateLimits: [{ ...PLAN[0], percentUsed: 100 }] }, { main: 5, sub: 5 }],
+]
+for (const [what, w, price] of CACHE_CASES) {
+  test('cache writes, ' + what + ': $' + price.main + ' in the main conversation, $' + price.sub + ' in a subagent', async ($, on) => {
+    const clock = world(on, { env: ACCOUNT, store: { cfg: enCfg }, ...w })
+    answering(on, clock, { t: { usage: opus({ cache_creation_input_tokens: 1e6 }) } })
+    await start($, 'desktop')
+    const ui = await $.ui.mount({ plugin: 'muxue-meter', surface: 'desktop', ...band() })
+    await step($, 't')
+    expect(await ui.find({ type: 'Text', text: new RegExp('Session \\$' + price.main + '\\.00') })).toBeDefined()
+    await step($, 't', 'agent-1')
+    expect(await ui.find({ type: 'Text', text: new RegExp('Session \\$' + (price.main + price.sub) + '\\.00') })).toBeDefined()
+    await ui.unmount()
+  })
+}
+
+test('cache writes: what the response says was kept for an hour goes before the settings', async ($, on) => {
+  const clock = world(on, { env: ACCOUNT, store: { cfg: enCfg }, rateLimits: PLAN })
+  const split = { ephemeral_1h_input_tokens: 500000, ephemeral_5m_input_tokens: 500000 }
+  answering(on, clock, { t: { usage: opus({ cache_creation_input_tokens: 1e6, cache_creation: split }) } })
+  await start($, 'desktop')
+  await step($, 't', 'agent-1')
+  const ui = await $.ui.mount({ plugin: 'muxue-meter', surface: 'desktop', ...band() })
+  // $4 + $2.50
+  expect(await ui.find({ type: 'Text', text: /Session \$6\.50/ })).toBeDefined()
+  await ui.unmount()
+})
+
+// ---- quota estimate: cutting at the readings -----------------------------------------------
+
+test('quota: what was spent just after the first reading counts, though they share a bucket', async ($, on) => {
+  const id = await hash('uuid-desktop')
+  const at = NOW - 60 * 60000
+  world(on, {
+    env: ACCOUNT,
+    store: {
+      cfg: enCfg,
+      // $7 before the first reading, $13 a minute after it, $5 later: $18 over 30 points.
+      's:old': {
+        upd: NOW,
+        days: {},
+        base: { [id]: { five_hour: { p: 0, r: NOW + 2 * H, at: at + 60000 } } },
+        b: {
+          [bucket(at)]: { [id]: { u: 20, s: [[at + 30000, 7], [at + 120000, 13]] } },
+          [bucket(at + 20 * 60000)]: { [id]: { u: 5 } },
+        },
+      },
+    },
+  })
+  await start($, 'desktop')
+  await measure($, [{ kind: 'five_hour', percentUsed: 30, resetsAt: iso(NOW + 2 * H) }])
+  const ui = await $.ui.mount({ plugin: 'muxue-meter', surface: 'desktop', ...band() })
+  await ui.press({ key: 'view-full' })
+  await ui.press({ key: 'tab-quota' })
+  expect(await ui.find({ type: 'Text', text: /^Predicted 5h quota \$60\.00$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('quota: a reading brought by a long response is as old as its headers, not an early reset', async ($, on) => {
+  const id = await hash('uuid-desktop')
+  const clock = world(on, {
+    env: ACCOUNT,
+    store: {
+      cfg: enCfg,
+      // Another session read 40% five minutes from now, $20 after the window's first reading at 0%.
+      's:other': {
+        upd: NOW,
+        days: {},
+        base: { [id]: { five_hour: { p: 0, r: NOW + 3 * H, at: NOW - H } } },
+        rl: { [id]: { five_hour: { p: 40, r: NOW + 3 * H, at: NOW + 5 * 60000 } } },
+        b: { [bucket(NOW - 30 * 60000)]: { [id]: { u: 20 } } },
+      },
+    },
+  })
+  // Eight minutes of answering: its headers said 10%.
+  answering(on, clock, { t: { usage: opus({ output_tokens: 50000 }), ms: 8 * 60000 } })
+  await start($, 'desktop')
+  await step($, 't')
+  await measure($, [{ kind: 'five_hour', percentUsed: 10, resetsAt: iso(NOW + 3 * H) }])
+  const ui = await $.ui.mount({ plugin: 'muxue-meter', surface: 'desktop', ...band() })
+  // The newest reading stays the other session's 40%, and its estimate $20 / 40%.
+  expect(await ui.find({ type: 'Text', text: /· 5h 40%/ })).toBeDefined()
+  await ui.press({ key: 'view-full' })
+  await ui.press({ key: 'tab-quota' })
+  expect(await ui.find({ type: 'Text', text: /^Predicted 5h quota \$50\.00$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('quota: sessions a point apart are not an early reset', async ($, on) => {
+  const id = await hash('uuid-desktop')
+  world(on, {
+    env: ACCOUNT,
+    store: {
+      cfg: enCfg,
+      's:a': {
+        upd: NOW,
+        days: {},
+        base: { [id]: { five_hour: { p: 0, r: NOW + 3 * H, at: NOW - H } } },
+        rl: { [id]: { five_hour: { p: 21, r: NOW + 3 * H, at: NOW - 60000 } } },
+        b: { [bucket(NOW - 30 * 60000)]: { [id]: { u: 10 } } },
+      },
+    },
+  })
+  await start($, 'desktop')
+  await measure($, [{ kind: 'five_hour', percentUsed: 20, resetsAt: iso(NOW + 3 * H) }])
+  const ui = await $.ui.mount({ plugin: 'muxue-meter', surface: 'desktop', ...band() })
+  await ui.press({ key: 'view-full' })
+  await ui.press({ key: 'tab-quota' })
+  expect(await ui.find({ type: 'Text', text: /^Predicted 5h quota \$50\.00$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('single spends are saved for the last hour and for buckets a reading falls in, and dropped elsewhere', async ($, on) => {
+  const id = await hash('uuid-desktop')
+  const cell = (t: number) => ({ [id]: { u: 1, s: [[t, 1]] } })
+  const sets: string[] = []
+  const written: { path: string; text: string }[] = []
+  const clock = world(on, {
+    env: ACCOUNT,
+    sets,
+    written,
+    store: {
+      cfg: enCfg,
+      migrated: true,
+      's:session-1': {
+        upd: NOW,
+        days: { '2026-10-02': { [id]: {} } },
+        base: { [id]: { seven_day: { p: 0, r: NOW + 48 * H, at: NOW - 5 * H } } },
+        b: { [bucket(NOW - 5 * H)]: cell(NOW - 5 * H), [bucket(NOW - 3 * H)]: cell(NOW - 3 * H), [bucket(NOW)]: cell(NOW) },
+      },
+    },
+  })
+  answering(on, clock, { t: { usage: opus({ output_tokens: 1000 }) } })
+  await start($, 'desktop')
+  await step($, 't')
+  await clock.advance(36 * 60000)
+  const saved = JSON.parse(written[written.length - 1].text).data['s:session-1'].b
+  expect(saved[bucket(NOW - 5 * H)][id].s).toHaveLength(1)
+  expect(saved[bucket(NOW - 3 * H)][id]).toEqual({ u: 1 })
+  expect(saved[bucket(NOW)][id].s).toHaveLength(2)
 })

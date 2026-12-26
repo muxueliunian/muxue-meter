@@ -8,9 +8,10 @@
 - `hooks/register.js`：导出 `register(on, options)`，所有逻辑都在这里
 - `hooks/prices.js`：价格表，由 `scripts/update-prices.mjs` 生成，不要手改
 - `scripts/update-prices.mjs`：解析官方价格页，重写 `hooks/prices.js` 并把 `plugin.json` 的补丁版本号加 1；页面有认不出的内容就报错、不写文件
+- `scripts/recount.mjs`：按会话记录重算 0.7.11 之前的缓存写入价值和额度估算；不加 `--write` 只预览，写入前自动备份
 - `types/index.d.ts`：`$.state` 的类型契约
 - `tests/*.test.ts`：`claude plugin test .` 运行的测试
-- `scripts/update-prices.test.mjs`：更新脚本的测试，用 `node --test scripts/update-prices.test.mjs` 运行
+- `scripts/*.test.mjs`：两个脚本的测试，用 `node --test scripts/update-prices.test.mjs scripts/recount.test.mjs` 运行
 - `.github/workflows/test.yml`：在 Windows / macOS / Linux 上跑 validate 和 test
 - `.github/workflows/prices.yml`：每天运行更新脚本，有变化时推到 `auto/prices` 分支并开 PR
 
@@ -43,6 +44,13 @@
 ## 价格
 - 按模型 id 里的完整版本号精确匹配；表里没有的版本显示“无价格”，不要让它落到旧版本的价格上
 - 官方页面删掉的模型保留在表里，历史用量还要用它计价
+
+- 缓存写入分 5 分钟和 1 小时两档（价格数组第 3、5 项），行里的 `c1` 是 `cw` 中 1 小时档的部分。响应里带分档就用响应的，否则由 `cacheTtl` 按 Claude Code 的优先级推断；`turn.step` 带 `agentId` 的是 subagent
+
+## 额度估算
+- 限额读数在响应结束时才送到，但数值是响应开始时的：`at` 必须记响应开始的时间（`readingTime`），否则并行会话的旧读数会被当成提前重置
+- 首尾两个桶按单笔花费（`s`）切分，不要整桶舍弃；其余桶的 `s` 由 `dropSpends` 清理
+- 估算方法有变、旧估算不能再用时，把 `EST_V` 加 1
 
 ## 发版
 - 版本号只在 `.claude-plugin/plugin.json` 的 `version`，插件运行时自己读取
